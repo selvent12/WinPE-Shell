@@ -9,7 +9,8 @@ WinPE-Shell is a fork of the shell part of [PExplorer](https://github.com/slorel
 by slorelee), itself based on the ReactOS Explorer. It is built entirely from source with the Microsoft build tools;
 no prebuilt third-party binaries are used.
 
-> Status: works in our own WinPE build (VMware; real hardware: AMD GPU with two monitors, Realtek Ethernet). No fixed
+> Status (v0.1.1): works in our own WinPE build (VMware; real hardware: AMD GPU with two monitors, Realtek Ethernet;
+> Wi-Fi tested in a VM with a USB Wi-Fi adapter). No fixed
 > folder: every program finds its configuration and logs next to its own exe (`<exe dir>\config`, `<exe dir>\logs`).
 
 ![Start menu, Windows 11 look](docs/img/startmenu-win11.jpg)
@@ -74,12 +75,15 @@ revert; brightness for laptop panels (WMI) and external monitors (DDC/CI, `dxva2
 the largest scale every display accepts, the same on all displays (the shell is system DPI aware), re-applied after a
 layout change or a revert; "Save as default". Works with the Basic Display Adapter.
 
-**Network** (for images where the network stays off until the user turns it on): `net off /boot` verifies the OFF
-state at start without waiting for slow services (they are stopped by a background `net off /finish`; services that
-must not run at boot, such as the Wi-Fi ones, are kept disabled until `net on` via `bootDisabled=`); `net on` installs drivers for adapters without one, starts the services in order, `wpeutil
-InitializeNetwork`, waits for a DHCP lease and checks DNS; `net off` disconnects and disables the adapters. Tray icon
-(off / turning on / connected), network window with adapters, IP, DNS and a Wi-Fi list (WPA2/WPA3-Personal through a
-temporary profile that is never stored). A state left behind by a killed process is reset.
+**Network** (for images where the network stays off until the user turns it on): `net off /boot` makes sure the
+image starts OFF (adapters disabled, no IPv4 address) without making the desktop wait for slow services: whatever is
+still stopping is finished and verified by a background `net off /finish`. Services that must not run before the user
+turns the network on (`Dnscache`, the Wi-Fi services `WlanSvc` / `Wcmsvc`) stay disabled at boot (`bootDisabled=`):
+`net on` switches them to demand start, `net off` back to disabled. `net on` installs drivers for adapters without one,
+starts the services in order, `wpeutil InitializeNetwork`, waits for a DHCP lease and checks DNS; `net off`
+disconnects, stops the services and disables the adapters, then verifies that no address and no service is left.
+Tray icon (off / turning on / connected), network window with adapters, IP, DNS and a Wi-Fi list (WPA2/WPA3-Personal
+through a temporary profile that is never stored). A state left behind by a killed process is reset.
 
 **Volume icon**: level / mute icon of the default playback device, volume window (slider, Mute, Mixer), menu (Mute,
 Volume mixer, Sound settings); follows device changes and live scale changes.
@@ -199,12 +203,14 @@ sysinfo=<command line>    ; e.g. a PowerShell script that shows system informati
 
 [network]
 mode=manual               ; manual | full-off | noNicKeepTcpip
-onServices=BFE,MpsSvc,nsi,Dhcp,Dnscache,NlaSvc,lmhosts,LanmanWorkstation,WlanSvc
-offServices=WlanSvc,LanmanWorkstation,lmhosts,NlaSvc,Dhcp
-bootDisabled=Dnscache
-waitSeconds=60
+onServices=BFE,MpsSvc,nsi,Dhcp,Dnscache,NlaSvc,lmhosts,LanmanWorkstation,Wcmsvc,WlanSvc
+offServices=WlanSvc,Wcmsvc,LanmanWorkstation,lmhosts,NlaSvc,Dhcp
+bootDisabled=Dnscache,WlanSvc,Wcmsvc  ; Start=4 in the image; "net on" -> demand start, "net off" -> disabled again
+waitSeconds=60            ; "net on": longest wait for a DHCP lease
 dnsTestName=
 ```
+`bootDisabled` services that refuse to be stopped (Dnscache) are accepted as still running after `net off`; all other
+`offServices` must be stopped for "OFF verified".
 Links handed to a configured command are passed as one quoted argument; links with quotes or control characters are
 refused. Network intent is kept in `HKLM\SOFTWARE\WinPE-Shell\Network` (`State`) in the RAM registry.
 
@@ -218,7 +224,7 @@ All files below are **Microsoft files from the ADK or from the matching `install
 | Shell (`WinPE-Shell.exe`) | none | `shell32`, `comctl32` v6, `shlwapi`, `uxtheme`, `dwmapi`, `msimg32` (in WinPE); the **`Windows\SystemResources\*.mun`** of every binary in the image (Windows 11 keeps system icons there: without them the Open/Save dialog crashes and MMC fails); the `en-US\*.mui` of every added file |
 | Folder windows (optional) | none | a file manager such as Explorer++ (`JS_FILEEXPLORER.3rd_filename`); the native folder window hangs in WinPE |
 | UI utility (`WinPE-ShellUI.exe`) | WinPE-WMI (brightness of laptop panels, `root\wmi`) | `iphlpapi`, `setupapi`, `cfgmgr32`, `newdev`, `dnsapi`, `wpeutil`, `drvload` (in WinPE); `dxva2.dll` (DDC/CI brightness of external monitors, loaded at run time); `ieframe.dll` (URI parsing: without it `start ms-settings:...` fails with "The specified module could not be found") |
-| Network window / Wi-Fi | (WinRE base: networking present) | network services `BFE MpsSvc nsi Dhcp Dnscache NlaSvc lmhosts LanmanWorkstation`; Wi-Fi: `WlanSvc`, `wlanapi.dll` (loaded at run time), `nwifi.sys`, WLAN profile / security DLLs; NIC / Wi-Fi drivers |
+| Network window / Wi-Fi | (WinRE base: networking present) | network services `BFE MpsSvc nsi Dhcp Dnscache NlaSvc lmhosts LanmanWorkstation`; Wi-Fi: `WlanSvc` (depends on `nativewifip`, `RpcSs`, `Ndisuio`, `wcmsvc`), `Wcmsvc` (`wcmsvc.dll`, `wcmapi.dll`, `wcmcsp.dll`; in its **own** svchost group - sharing WlanSvc's froze WinPE), `wlanapi.dll` (loaded at run time), `nwifi.sys`, WLAN profile / security DLLs; the `Control\NetworkSetup2\Filters` keys of the Native WiFi filters (without them NativeWifiP does not start and there is no WLAN interface); NIC / Wi-Fi drivers (the in-box ones from `install.wim` load in WinPE; some newer vendor drivers do not) |
 | Volume icon | none | Core Audio (`AudioSrv`, `AudioEndpointBuilder`, `mmdevapi.dll`, `audioses.dll`), the in-box audio driver packages (`hdaudbus`, `hdaudio`, `ks`, `wdmaudio`, `usbaudio2`, ...), optional `SndVol.exe` (mixer) and `mmsys.cpl` (Sound panel) |
 | Live display scale | none | `user32` DisplayConfig (in WinPE); the shell's manifest is system DPI aware |
 | `WinPE-ShellStart.exe` | none | `wpeinit` (in WinPE); `cmd.exe` as the rescue prompt |
@@ -231,7 +237,8 @@ All files below are **Microsoft files from the ADK or from the matching `install
   `<dir>\bin\`.
 - **Registry** (offline): `Classes\ms-settings` and `ms-availablenetworks` -> `"<dir>\WinPE-ShellUI.exe" uri "%1"`; remove
   leftover `DesktopBackground\Shell\*` verbs; per-user settings in `HKU\.DEFAULT` (the shell runs as SYSTEM); network
-  off by default (`EnableNetwork=false` in `Unattend.xml`, services on demand, `Dnscache` disabled at boot).
+  off by default (`EnableNetwork=false` in `Unattend.xml`, services on demand, `Dnscache`, `WlanSvc` and `Wcmsvc`
+  disabled at boot).
 - **Startup**: `winpeshl.ini` starts one long-running launcher that runs `wpeinit`, the startup steps (`net off /boot`,
   `tray-net`, `tray-vol`, a display layout script) and then starts and watches the shell (restart on exit; treat exit
   code `0x7F04` as a requested restart). If the last program in `winpeshl.ini` exits, WinPE reboots.
@@ -240,7 +247,8 @@ All files below are **Microsoft files from the ADK or from the matching `install
 - The Windows 11 `explorer.exe` cannot be the WinPE shell (its taskbar needs AppX/XAML and a real logon session).
 
 ## 6. Changes compared with upstream
-Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19).
+Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19). Releases: **v0.1.0** = 01-16,
+**v0.1.1** = 01-19 (see [Releases](https://github.com/selvent12/WinPE-Shell/releases)).
 - **01-06** VS 2022 (v143) + Windows 11 SDK; no `-install` (no `Winlogon\Shell` write); no `Run`/`RunOnce` processing;
   no `wsock32`; empty / not-ready drives as empty folders; x64 clean (truncation warnings are errors).
 - **07** Desktop context menu (Display settings, System properties, Open command window here, Restart shell, Restart,
@@ -271,7 +279,13 @@ Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19).
   typo in the ReactOS code) - fixed, and the remaining unbounded string copies replaced; hang detection in the
   watchdog; task "x" button, `visible` / `disable_showdesktop` / `hide_toggle_button` / clock `visible` options;
   `dim` (screen dimming) and `bitlocker` (unlock) in the utility; "show desktop" strip, Start button picture from an
-  `.ico` file, quick launch `visible`, run-time pins (Start menu / taskbar, pins file on the boot stick), `tray-bat`.
+  `.ico` file, quick launch `visible`, run-time pins (Start menu / taskbar, pins file on the boot stick), `tray-bat`;
+  BitLocker key information (protectors, recovery key ID) and unlock with a key file (.BEK).
+- **19** Review fixes and Wi-Fi (v0.1.1): the BitLocker key information is read without blocking and with a 60 s
+  limit; the snipping tool checks every GDI step and frees partial captures; the `GetShellWindow` hook is off by
+  default, restores the page protection and flushes the instruction cache; `net off /boot` no longer makes the desktop
+  wait (with a Wi-Fi adapter it took 60 s) - background `net off /finish`, a second stop pass for a manual `net off`,
+  Wi-Fi services disabled at boot (`bootDisabled`) and still verified.
 
 ## 7. License and credits
 - Shell (`src/`): GNU LGPL 2.1 or later, as the upstream sources. Descends from the **ReactOS Explorer** (Copyright the
