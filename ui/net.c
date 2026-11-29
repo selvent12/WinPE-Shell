@@ -11,7 +11,9 @@
  *       "wpeutil WaitForNetwork" and a wait for a DHCP lease, both limited to waitSeconds.
  * OFF = disconnect Wi-Fi, "ipconfig /release" (if a lease exists), disable physical NICs (until reboot), stop
  *       offServices in order (active dependents first), verify: no IPv4 address left, services stopped.
- * /boot (startup step after drvload): the same checks; makes sure the image starts in the OFF state and logs it.
+ * /boot (startup step after drvload): the same checks; makes sure the image starts in the OFF state and logs it. It does
+ *       not wait for slow services (WlanSvc needs ~60 s): adapters disabled + no IPv4 = OFF, and a background
+ *       "net off /finish" (= quiet "net off") stops and verifies the rest.
  * Settings: <exe dir>\config\winpe-shellui.ini [network] mode=manual|full-off|noNicKeepTcpip, onServices=, offServices=,
  *           waitSeconds= (written by the builder from build.json). Intent: HKLM\SOFTWARE\WinPE-Shell\Network State=on|off|
  *           turning-on|turning-off (RAM registry). Every step goes to <exe dir>\logs\winpe-shellui.log ("net: ..."); console
@@ -172,6 +174,18 @@ static DWORD SvcCurrent(SC_HANDLE scm, const wchar_t *name)
     return r;
 }
 
+/* TRUE if the service runs and does not accept SERVICE_CONTROL_STOP (Dnscache refuses it by design) */
+static BOOL SvcRefusesStop(SC_HANDLE scm, const wchar_t *name)
+{
+    SC_HANDLE s = OpenServiceW(scm, name, SERVICE_QUERY_STATUS);
+    SERVICE_STATUS st;
+    BOOL r = FALSE;
+    if (!s) return FALSE;
+    if (QueryServiceStatus(s, &st)) r = st.dwCurrentState == SERVICE_RUNNING && !(st.dwControlsAccepted & SERVICE_ACCEPT_STOP);
+    CloseServiceHandle(s);
+    return r;
+}
+
 static BOOL SvcWait(SC_HANDLE s, DWORD want, DWORD timeoutMs, DWORD *last)
 {
     SERVICE_STATUS st;
@@ -216,6 +230,8 @@ static BOOL SvcStart(SC_HANDLE scm, const wchar_t *name, BOOL *missing)
     return ok;
 }
 
+static DWORD s_stopWaitMs = 20000;   /* per service; "net off /boot" uses a short wait (see NetOff) */
+
 static void SvcStopTree(SC_HANDLE scm, const wchar_t *name, int depth)
 {
     SC_HANDLE s = OpenServiceW(scm, name, SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS);
@@ -235,7 +251,7 @@ static void SvcStopTree(SC_HANDLE scm, const wchar_t *name, int depth)
         CloseServiceHandle(s);
         return;
     }
-    Log(L"net: service %s: %s (%lu ms)", name, SvcWait(s, SERVICE_STOPPED, 20000, &last) ? L"stopped" : L"still not stopped", GetTickCount() - t0);
+    Log(L"net: service %s: %s (%lu ms)", name, SvcWait(s, SERVICE_STOPPED, s_stopWaitMs, &last) ? L"stopped" : L"still not stopped", GetTickCount() - t0);
     CloseServiceHandle(s);
 }
 
@@ -618,10 +634,40 @@ static int NetOff(BOOL quiet, BOOL boot)
     if (scm && SvcCurrent(scm, L"WlanSvc") == SERVICE_RUNNING) WlanDisconnectAll();
     NetIPv4(&leases, NULL, 0);
     if (leases) { wchar_t cmd[MAX_PATH + 32], sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH); _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\\ipconfig.exe\" /release", sys); Log(L"net off: ipconfig /release -> rc=%ld", (long)RunWait(cmd, 20000, NULL)); }
-    phys = NetDevices(FALSE, FALSE);
+    /* With a Wi-Fi adapter, WlanSvc needs ~60 s to stop in PE (STOP_PENDING; Wcmsvc refuses 1051 under it), whether the
+       adapter is disabled before or after - VM 2026-11-28/29 (8811CU). The startup waits for "net off /boot" before the
+       shell, so /boot only sends the stops (short wait), disables the adapters (= no network) and leaves the rest to a
+       background "net off /finish". */
+    if (boot) s_stopWaitMs = 3000;
     if (scm) {
         wcsncpy_s(buf, _countof(buf), c.off, _TRUNCATE);
         for (tok = wcstok_s(buf, L", ", &ctx); tok; tok = wcstok_s(NULL, L", ", &ctx)) SvcStopTree(scm, tok, 0);
+    }
+    phys = NetDevices(FALSE, FALSE);
+    if (scm) {
+        /* second pass: a service restarted by the adapter change, or still STOP_PENDING. Wait up to 40 s, stop again. */
+        if (!boot) {
+            DWORD t1 = GetTickCount();
+            BOOL pending = TRUE;
+            while (pending && GetTickCount() - t1 < 40000) {
+                BOOL busy = FALSE;    /* a service still in START/STOP_PENDING: wait, a stop now only fails (1061/1051) */
+                pending = FALSE;
+                wcsncpy_s(buf, _countof(buf), c.off, _TRUNCATE); ctx = NULL;
+                for (tok = wcstok_s(buf, L", ", &ctx); tok; tok = wcstok_s(NULL, L", ", &ctx)) {
+                    DWORD s = SvcCurrent(scm, tok);
+                    if (!s || s == SERVICE_STOPPED || (InList(c.bootDis, tok) && SvcRefusesStop(scm, tok))) continue;
+                    pending = TRUE;
+                    if (s != SERVICE_RUNNING) busy = TRUE;
+                }
+                if (pending && !busy) {          /* only running ones left: stop them again (in list order) */
+                    wcsncpy_s(buf, _countof(buf), c.off, _TRUNCATE); ctx = NULL;
+                    for (tok = wcstok_s(buf, L", ", &ctx); tok; tok = wcstok_s(NULL, L", ", &ctx))
+                        if (SvcCurrent(scm, tok) == SERVICE_RUNNING && !(InList(c.bootDis, tok) && SvcRefusesStop(scm, tok))) SvcStopTree(scm, tok, 0);
+                }
+                if (pending) Sleep(1000);
+            }
+            if (GetTickCount() - t1 > 600) Log(L"net off: second stop pass %lu ms (%s)", GetTickCount() - t1, pending ? L"services still running" : L"all stopped");
+        }
         SvcSetStartList(scm, c.bootDis, SERVICE_DISABLED);
         if (SvcCurrent(scm, L"Dnscache") == SERVICE_RUNNING) Log(L"net off: Dnscache (DNS Client) left running: it refuses SERVICE_STOP by design; without adapters / IP it sends nothing. its start type goes back to disabled (bootDisabled)");
     }
@@ -632,7 +678,7 @@ static int NetOff(BOOL quiet, BOOL boot)
         wcsncpy_s(buf, _countof(buf), c.off, _TRUNCATE); ctx = NULL;
         for (tok = wcstok_s(buf, L", ", &ctx); tok; tok = wcstok_s(NULL, L", ", &ctx)) {
             DWORD s = SvcCurrent(scm, tok);
-            if (s && s != SERVICE_STOPPED && InList(c.bootDis, tok)) {
+            if (s && s != SERVICE_STOPPED && InList(c.bootDis, tok) && SvcRefusesStop(scm, tok)) {
                 Log(L"net off: %s still running: it refuses stop by design; start type disabled, no adapter/IP so no traffic (accepted)", tok);
                 continue;
             }
@@ -642,6 +688,23 @@ static int NetOff(BOOL quiet, BOOL boot)
     }
     NetSetState(L"off");
     rcode = (ips == 0 && !running[0]) ? NRC_OK : NRC_NOTVERIFIED;
+    if (boot && ips == 0 && running[0]) {
+        /* adapters disabled + no IPv4: no network. The services still stopping are finished (and verified) by a
+           background "net off /finish", started after the lock is released (it takes the same lock). */
+        Log(L"net off /boot: done in %lu ms: physical NICs=%d IPv4 addresses=0 -> OFF (adapters disabled); still stopping=[%s] -> finished in the background (net off /finish)",
+            GetTickCount() - t0, phys, running);
+        NetUnlock(lock);
+        {
+            wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
+            STARTUPINFOW si = { sizeof(si) };
+            PROCESS_INFORMATION pi;
+            GetModuleFileNameW(NULL, exe, MAX_PATH);
+            _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\" net off /finish", exe);
+            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+            else Log(L"net off /boot: starting \"net off /finish\" FAILED err=%lu", GetLastError());
+        }
+        return NRC_OK;
+    }
     Log(L"net off%s: done in %lu ms: physical NICs=%d IPv4 addresses=%d [%s] still running=[%s] -> %s", boot ? L" /boot" : L"",
         GetTickCount() - t0, phys, ips, list, running, rcode == NRC_OK ? L"OFF verified" : L"WARNING: OFF NOT verified");
     NetUnlock(lock);
@@ -695,6 +758,7 @@ int NetCommand(int argc, wchar_t **argv)
     for (i = 3; i < argc; i++) {
         if (!_wcsicmp(argv[i], L"/quiet") || !_wcsicmp(argv[i], L"-quiet")) quiet = TRUE;
         else if (!_wcsicmp(argv[i], L"/boot") || !_wcsicmp(argv[i], L"-boot")) { boot = TRUE; quiet = TRUE; }
+        else if (!_wcsicmp(argv[i], L"/finish")) { quiet = TRUE; Log(L"net off /finish: background stop of the services left by \"net off /boot\""); }
     }
     if (!_wcsicmp(verb, L"on")) return NetOn(quiet);
     if (!_wcsicmp(verb, L"off")) return NetOff(quiet, boot);

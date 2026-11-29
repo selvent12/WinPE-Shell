@@ -406,7 +406,8 @@ HWND WINAPI MyGetShellWindow()
 static void HookGetShellWindow()
 {
     static HMODULE hUser32Dll = NULL;
-    static BOOL hookAPI = JCFG2_DEF("JS_FILEEXPLORER", "hook_GetShellWindow", true).ToBool();
+    /* default false (audit 2026-11-28): it patches USER32 code in this process; README already recommends false */
+    static BOOL hookAPI = JCFG2_DEF("JS_FILEEXPLORER", "hook_GetShellWindow", false).ToBool();
 #ifdef _WIN64
     int shellcode_len = 12;
 #else
@@ -420,8 +421,10 @@ static void HookGetShellWindow()
 
     DWORD lpflOldProtect = 0;
     if (!pAddr) return;
-    if (VirtualProtect(pAddr, 32, PAGE_EXECUTE_READWRITE, &lpflOldProtect)) {
-        if (lpflOldProtect < shellcode_len) return;
+    /* only the bytes that are written; the old protection is restored and the instruction cache flushed
+       (the old code compared the protection flags with the code length and left the page RWX) */
+    if (VirtualProtect(pAddr, shellcode_len, PAGE_EXECUTE_READWRITE, &lpflOldProtect)) {
+        DWORD tmp = 0;
 #ifdef _WIN64
         BYTE HackCode[12] = { 0x48, 0xb8 };
         HackCode[10] = 0x50;
@@ -434,6 +437,8 @@ static void HookGetShellWindow()
         memcpy(&HackCode[1], &dwJmpAddr, 4);
 #endif
         memcpy(((unsigned char *)pAddr), HackCode, shellcode_len);
+        FlushInstructionCache(GetCurrentProcess(), pAddr, shellcode_len);
+        VirtualProtect(pAddr, shellcode_len, lpflOldProtect, &tmp);
     }
     return;
 }

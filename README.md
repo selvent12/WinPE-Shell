@@ -75,7 +75,8 @@ the largest scale every display accepts, the same on all displays (the shell is 
 layout change or a revert; "Save as default". Works with the Basic Display Adapter.
 
 **Network** (for images where the network stays off until the user turns it on): `net off /boot` verifies the OFF
-state at start; `net on` installs drivers for adapters without one, starts the services in order, `wpeutil
+state at start without waiting for slow services (they are stopped by a background `net off /finish`; services that
+must not run at boot, such as the Wi-Fi ones, are kept disabled until `net on` via `bootDisabled=`); `net on` installs drivers for adapters without one, starts the services in order, `wpeutil
 InitializeNetwork`, waits for a DHCP lease and checks DNS; `net off` disconnects and disables the adapters. Tray icon
 (off / turning on / connected), network window with adapters, IP, DNS and a Wi-Fi list (WPA2/WPA3-Personal through a
 temporary profile that is never stored). A state left behind by a killed process is reset.

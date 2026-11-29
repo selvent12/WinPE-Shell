@@ -220,9 +220,24 @@ static DWORD WINAPI InfoThread(LPVOID p)
             CloseHandle(inR); inR = NULL; CloseHandle(outW); outW = NULL;
             WriteFile(inW, drive, 3, &n, NULL);
             CloseHandle(inW); inW = NULL;
-            while (got < sizeof(out) - 1 && ReadFile(outR, out + got, (DWORD)(sizeof(out) - 1 - got), &n, NULL) && n) got += n;
+            /* read only what is there (PeekNamedPipe): a hung PowerShell that keeps the pipe open must not block this
+               thread for ever; after 60 s it is terminated (audit 2026-11-28) */
+            {
+                DWORD t0 = GetTickCount(), avail;
+                BOOL done = FALSE;
+                for (;;) {
+                    while (got < sizeof(out) - 1 && PeekNamedPipe(outR, NULL, 0, NULL, &avail, NULL) && avail) {
+                        DWORD want = (DWORD)(sizeof(out) - 1 - got);
+                        if (avail < want) want = avail;
+                        if (!ReadFile(outR, out + got, want, &n, NULL) || !n) break;
+                        got += n;
+                    }
+                    if (done) break;
+                    if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) done = TRUE;   /* one more read pass */
+                    else if (GetTickCount() - t0 > 60000) { TerminateProcess(pi.hProcess, 1); Log(L"bitlocker: key info: PowerShell timed out"); break; }
+                }
+            }
             out[got] = 0;
-            WaitForSingleObject(pi.hProcess, 60000);
             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         } else Log(L"bitlocker: key info: PowerShell start failed err=%lu", GetLastError());
     }

@@ -66,11 +66,16 @@ static int TS(double v) { return (int)(v * T.s + 0.5); }
 static HBITMAP CopyArea(HBITMAP src, int x, int y, int w, int h)
 {
     HDC screen = GetDC(NULL), s = CreateCompatibleDC(screen), d = CreateCompatibleDC(screen);
-    HBITMAP out = CreateCompatibleBitmap(screen, w, h);
-    HGDIOBJ os = SelectObject(s, src), od = SelectObject(d, out);
-    BitBlt(d, 0, 0, w, h, s, x, y, SRCCOPY);
-    SelectObject(s, os); SelectObject(d, od);
-    DeleteDC(s); DeleteDC(d); ReleaseDC(NULL, screen);
+    HBITMAP out = (s && d && w > 0 && h > 0) ? CreateCompatibleBitmap(screen, w, h) : NULL;
+    if (out) {
+        HGDIOBJ os = SelectObject(s, src), od = SelectObject(d, out);
+        BOOL ok = BitBlt(d, 0, 0, w, h, s, x, y, SRCCOPY);
+        SelectObject(s, os); SelectObject(d, od);
+        if (!ok) { Log(L"snip: copy of %dx%d failed err=%lu", w, h, GetLastError()); DeleteObject(out); out = NULL; }
+    } else Log(L"snip: no bitmap for %dx%d (err=%lu)", w, h, GetLastError());
+    if (s) DeleteDC(s);
+    if (d) DeleteDC(d);
+    ReleaseDC(NULL, screen);
     return out;
 }
 
@@ -85,11 +90,19 @@ static BOOL Capture(void)
     RECT r = { 0, 0, 0, 0 };
     S.vx = GetSystemMetrics(SM_XVIRTUALSCREEN); S.vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     S.vw = GetSystemMetrics(SM_CXVIRTUALSCREEN); S.vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    S.shot = CreateCompatibleBitmap(screen, S.vw, S.vh);
-    S.dim = CreateCompatibleBitmap(screen, S.vw, S.vh);
-    if (!S.shot || !S.dim) { DeleteDC(m); ReleaseDC(NULL, screen); return FALSE; }
+    S.shot = (m && S.vw > 0 && S.vh > 0) ? CreateCompatibleBitmap(screen, S.vw, S.vh) : NULL;
+    S.dim = S.shot ? CreateCompatibleBitmap(screen, S.vw, S.vh) : NULL;
+    if (!S.shot || !S.dim) {      /* e.g. 4K + Full HD with little free memory: free the one that was made (audit 2026-11-28) */
+        Log(L"snip: no %dx%d screen bitmaps (err=%lu)", S.vw, S.vh, GetLastError());
+        if (S.shot) DeleteObject(S.shot);
+        if (S.dim) DeleteObject(S.dim);
+        S.shot = S.dim = NULL;
+        if (m) DeleteDC(m);
+        ReleaseDC(NULL, screen);
+        return FALSE;
+    }
     o = SelectObject(m, S.shot);
-    BitBlt(m, 0, 0, S.vw, S.vh, screen, S.vx, S.vy, SRCCOPY | CAPTUREBLT);
+    if (!BitBlt(m, 0, 0, S.vw, S.vh, screen, S.vx, S.vy, SRCCOPY | CAPTUREBLT)) Log(L"snip: screen capture failed err=%lu", GetLastError());
     m2 = CreateCompatibleDC(screen);
     SelectObject(m2, S.dim);
     BitBlt(m2, 0, 0, S.vw, S.vh, m, 0, 0, SRCCOPY);
