@@ -642,6 +642,22 @@ void NotifyArea::CancelModes()
         PostMessage(it->_hWnd, WM_CANCELMODE, 0, 0);
 }
 
+// Windows' own battery icon (stobject.dll, loaded by SSOThread), identified by its fixed GUID
+static bool IsWindowsBatteryIcon(NOTIFYICONDATA *pnid)
+{
+    static const GUID power = { 0x7820ae75, 0x23e3, 0x4229, { 0x82, 0xc1, 0xe4, 0x1c, 0xb6, 0x7d, 0x5b, 0x9c } };
+    DWORD size = pnid->cbSize;
+    if (size == PF_NOTIFYICONDATAW_V3_SIZE || size == PF_NOTIFYICONDATAW_V4_SIZE) {
+        X86_NOTIFYICONDATAW *p = (X86_NOTIFYICONDATAW *)pnid;
+        return (p->uFlags & NIF_GUID) && IsEqualGUID(p->guidItem, power);
+    }
+    if (size == PF_NOTIFYICONDATAW_V3_SIZE + 16 || size == PF_NOTIFYICONDATAW_V4_SIZE + 20) {
+        X64_NOTIFYICONDATAW *p = (X64_NOTIFYICONDATAW *)pnid;
+        return (p->uFlags & NIF_GUID) && IsEqualGUID(p->guidItem, power);
+    }
+    return false;
+}
+
 LRESULT NotifyArea::ProcessTrayNotification(int notify_code, NOTIFYICONDATA *pnid)
 {
     bool changes = false;
@@ -649,6 +665,10 @@ LRESULT NotifyArea::ProcessTrayNotification(int notify_code, NOTIFYICONDATA *pni
     switch (notify_code) {
     case NIM_ADD:
     case NIM_MODIFY: {
+        // one battery icon only: WinPE-ShellUI tray-bat replaces the Windows one while it runs
+        if (IsWindowsBatteryIcon(pnid) && FindWindow(TEXT("WinPE-Shell.TrayBat"), NULL))
+            return TRUE;
+
         // special handling for windows Task Manager
         UINT uid = GET_NID_uID(pnid);
         if ((INT32)uid < 0) { // handle Task Manager's uIDs - 0xffffffff~0xfffffff4

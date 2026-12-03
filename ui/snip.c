@@ -102,7 +102,13 @@ static BOOL Capture(void)
         return FALSE;
     }
     o = SelectObject(m, S.shot);
-    if (!BitBlt(m, 0, 0, S.vw, S.vh, screen, S.vx, S.vy, SRCCOPY | CAPTUREBLT)) Log(L"snip: screen capture failed err=%lu", GetLastError());
+    if (!BitBlt(m, 0, 0, S.vw, S.vh, screen, S.vx, S.vy, SRCCOPY | CAPTUREBLT)) {    /* no black picture as a "snip" */
+        Log(L"snip: BitBlt from the screen failed err=%lu", GetLastError());
+        SelectObject(m, o); DeleteDC(m); ReleaseDC(NULL, screen);
+        DeleteObject(S.shot); DeleteObject(S.dim);
+        S.shot = S.dim = NULL;
+        return FALSE;
+    }
     m2 = CreateCompatibleDC(screen);
     SelectObject(m2, S.dim);
     BitBlt(m2, 0, 0, S.vw, S.vh, m, 0, 0, SRCCOPY);

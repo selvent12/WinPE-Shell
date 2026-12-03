@@ -702,6 +702,57 @@ HRESULT DesktopWindow::OnDefaultCommand(LPIDA pida)
 #define ICON_ALGORITHM_DEF 0
 #define ID_TIMER_ADJUST_ICONPOSITION 815
 
+// Desktop icon spacing: the shell view takes it from the system icon metrics, which do not follow a live scale change
+// (icons overlapped, labels cut off). The cell is computed here from the real icon size and label font instead, and
+// replaces every spacing the shell view sets.
+static LPARAM DesktopIconSpacing(HWND lv)
+{
+    int cx = 0, cy = 0;
+    HIMAGELIST il = ListView_GetImageList(lv, LVSIL_NORMAL);
+    if (!il || !ImageList_GetIconSize(il, &cx, &cy) || cx <= 0 || cy <= 0) {
+        cx = GetSystemMetrics(SM_CXICON);
+        cy = GetSystemMetrics(SM_CYICON);
+    }
+
+    int line = cy / 3;      // label line height
+    HDC hdc = GetDC(lv);
+    if (hdc) {
+        HFONT font = (HFONT)SendMessage(lv, WM_GETFONT, 0, 0);
+        HGDIOBJ old = font ? SelectObject(hdc, font) : NULL;
+        TEXTMETRIC tm;
+        if (GetTextMetrics(hdc, &tm)) line = tm.tmHeight;
+        if (old) SelectObject(hdc, old);
+        ReleaseDC(lv, hdc);
+    }
+    // width: room for a label wider than the icon; height: icon + two label lines + a gap
+    return MAKELPARAM(cx * 7 / 4, cy + 2 * line + cy / 3);
+}
+
+static LRESULT CALLBACK DesktopListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR)
+{
+    switch (msg) {
+    case LVM_SETICONSPACING: {
+        DWORD before = ListView_GetItemSpacing(hwnd, FALSE);
+        LRESULT res = DefSubclassProc(hwnd, msg, wp, DesktopIconSpacing(hwnd));
+        // the list does not erase the icons drawn at the old positions
+        if (ListView_GetItemSpacing(hwnd, FALSE) != before)
+            RedrawWindow(GetParent(hwnd), NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        return res;
+    }
+    case LVM_SETIMAGELIST:
+    case WM_SETFONT:            // icon size or label font changed: new cell size
+    case WM_SETTINGCHANGE: {    // the list takes the spacing from the system metrics again, without LVM_SETICONSPACING
+        LRESULT res = DefSubclassProc(hwnd, msg, wp, lp);
+        if (msg != LVM_SETIMAGELIST || wp == LVSIL_NORMAL) SendMessage(hwnd, LVM_SETICONSPACING, 0, 0);
+        return res;
+    }
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, DesktopListProc, id);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 DesktopShellView::DesktopShellView(HWND hwnd, IShellView *pShellView)
     :  super(hwnd),
        _pShellView(pShellView)
@@ -715,6 +766,8 @@ DesktopShellView::DesktopShellView(HWND hwnd, IShellView *pShellView)
 
     // subclass background window
     //new BackgroundWindow(_hwndListView);
+    if (_hwndListView && SetWindowSubclass(_hwndListView, DesktopListProc, 1, 0))
+        SendMessage(_hwndListView, LVM_SETICONSPACING, 0, 0);
 
     _menu_pt = {-1, -1};
     //refresh();

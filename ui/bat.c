@@ -6,11 +6,12 @@
  *
  * - icon: battery outline filled by the charge (green, orange at 20 % or less, red at 10 % or less), a plug mark
  *   while on AC power; tooltip: "Battery 76 % - charging" / "... - 1 h 20 min left" / "... - plugged in";
- * - left or right click: a small menu with the same information;
+ * - left or right click: a small menu with the same information and the screen timeout on battery;
  * - GetSystemPowerStatus on WM_POWERBROADCAST and every 30 s. Log: "tray-bat: ...".
  */
 #include "shellui.h"
 #include <shellapi.h>
+#include <powrprof.h>
 #include <stdlib.h>
 #include <wchar.h>
 
@@ -85,7 +86,7 @@ static void StatusText(wchar_t *s, size_t n)
     int pct = T.ps.BatteryLifePercent <= 100 ? T.ps.BatteryLifePercent : -1;
     wchar_t p[16] = L"?";
     if (pct >= 0) _snwprintf_s(p, _countof(p), _TRUNCATE, L"%d%%", pct);
-    if (T.ps.BatteryFlag & 8) _snwprintf_s(s, n, _TRUNCATE, L"Battery %s - charging", p);
+    if (T.ps.BatteryFlag != 255 && (T.ps.BatteryFlag & 8)) _snwprintf_s(s, n, _TRUNCATE, L"Battery %s - charging", p);
     else if (T.ps.ACLineStatus == 1) _snwprintf_s(s, n, _TRUNCATE, L"Battery %s - plugged in", p);
     else if (T.ps.BatteryLifeTime != (DWORD)-1)
         _snwprintf_s(s, n, _TRUNCATE, L"Battery %s - %lu h %02lu min left", p, T.ps.BatteryLifeTime / 3600, (T.ps.BatteryLifeTime % 3600) / 60);
@@ -115,20 +116,78 @@ static void Update(BOOL force)
     if (T.added) Log(L"tray-bat: icon added (%s)", nd.szTip);
 }
 
+/* screen timeout on battery (power scheme, seconds, 0 = never). The automatic dimming before it is turned off, also on
+   AC power: the timeout is the only setting. Kept until the next boot (WinPE runs from RAM). */
+static const GUID SUB_VIDEO = { 0x7516b95f, 0xf776, 0x4464, { 0x8c, 0x53, 0x06, 0x16, 0x7f, 0x40, 0xcc, 0x99 } };
+static const GUID VIDEO_IDLE = { 0x3c0bc021, 0xc8a8, 0x4e07, { 0xa9, 0x73, 0x6b, 0x14, 0xcb, 0xcb, 0x2b, 0x7e } };
+static const GUID VIDEO_DIM = { 0x17aaa29b, 0x8b43, 0x4b94, { 0xaa, 0xfe, 0x35, 0xf6, 0x4d, 0xaa, 0xf1, 0xee } };
+#define SCREEN_OFF_DEFAULT 15      /* minutes */
+static const int s_offMin[] = { 2, 5, 10, 15, 30, 60, 0 };
+#define IDM_OFF 100                /* IDM_OFF + index in s_offMin */
+
+static void SetScreenOff(int minutes)
+{
+    GUID *sch = NULL;
+    DWORD rc = PowerGetActiveScheme(NULL, &sch);
+    if (rc == ERROR_SUCCESS) {
+        rc = PowerWriteDCValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_IDLE, (DWORD)minutes * 60);
+        if (rc == ERROR_SUCCESS) rc = PowerWriteDCValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_DIM, 0);
+        if (rc == ERROR_SUCCESS) rc = PowerWriteACValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_DIM, 0);
+        if (rc == ERROR_SUCCESS) rc = PowerSetActiveScheme(NULL, sch);
+        LocalFree(sch);
+    }
+    Log(L"tray-bat: screen off on battery after %d min (0 = never), no automatic dimming: rc=%lu", minutes, rc);
+}
+
+/* hard disks on battery: the image has 30 s (meant as minutes), which parks them all the time. Takes effect with the
+   PowerSetActiveScheme of SetScreenOff, called after it. */
+#define DISK_OFF_MINUTES 30
+static void SetDiskOff(void)
+{
+    static const GUID subDisk = { 0x0012ee47, 0x9041, 0x4b5d, { 0x9b, 0x77, 0x53, 0x5f, 0xba, 0x8b, 0x14, 0x42 } };
+    static const GUID diskIdle = { 0x6738e2c4, 0xe8a5, 0x4a42, { 0xb1, 0x6a, 0xe0, 0x40, 0xe7, 0x69, 0x75, 0x6e } };
+    GUID *sch = NULL;
+    DWORD rc = PowerGetActiveScheme(NULL, &sch);
+    if (rc == ERROR_SUCCESS) {
+        rc = PowerWriteDCValueIndex(NULL, sch, &subDisk, &diskIdle, DISK_OFF_MINUTES * 60);
+        LocalFree(sch);
+    }
+    Log(L"tray-bat: hard disks off on battery after %d min: rc=%lu", DISK_OFF_MINUTES, rc);
+}
+
+static int GetScreenOff(void)      /* minutes, -1 unknown */
+{
+    GUID *sch = NULL;
+    DWORD sec = 0, rc;
+    if (PowerGetActiveScheme(NULL, &sch) != ERROR_SUCCESS) return -1;
+    rc = PowerReadDCValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_IDLE, &sec);
+    LocalFree(sch);
+    return rc == ERROR_SUCCESS && sec % 60 == 0 ? (int)(sec / 60) : -1;
+}
+
 static void InfoMenu(void)
 {
-    HMENU m = CreatePopupMenu();
+    HMENU m = CreatePopupMenu(), off = CreatePopupMenu();
     wchar_t s[128];
     POINT pt;
+    int i, cmd, cur = GetScreenOff();
     StatusText(s, _countof(s));
     AppendMenuW(m, MF_STRING | MF_GRAYED, 1, s);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 2, T.ps.ACLineStatus == 1 ? L"Power: AC adapter" : (T.ps.ACLineStatus == 0 ? L"Power: battery" : L"Power: unknown"));
     if (T.ps.SystemStatusFlag & 1) AppendMenuW(m, MF_STRING | MF_GRAYED, 3, L"Battery saver is on");
+    for (i = 0; i < (int)_countof(s_offMin); i++) {
+        if (s_offMin[i]) _snwprintf_s(s, _countof(s), _TRUNCATE, L"%d minutes", s_offMin[i]);
+        else wcscpy_s(s, _countof(s), L"Never");
+        AppendMenuW(off, MF_STRING | (s_offMin[i] == cur ? MF_CHECKED : 0), (UINT_PTR)IDM_OFF + i, s);
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)off, L"On battery, turn off screen after");
     GetCursorPos(&pt);
     SetForegroundWindow(T.hwnd);
-    TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, T.hwnd, NULL);
+    cmd = (int)TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, T.hwnd, NULL);
     PostMessageW(T.hwnd, WM_NULL, 0, 0);
-    DestroyMenu(m);
+    DestroyMenu(m);     /* also the submenu */
+    if (cmd >= IDM_OFF && cmd < IDM_OFF + (int)_countof(s_offMin)) SetScreenOff(s_offMin[cmd - IDM_OFF]);
 }
 
 static LRESULT CALLBACK TrayBatProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -180,6 +239,8 @@ int BatTray(void)
     T.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, TB_CLASS, L"WinPE-Shell battery", WS_POPUP, 0, 0, 0, 0, NULL, NULL, hi, NULL);
     if (!T.hwnd) { Log(L"tray-bat: CreateWindow failed err=%lu", GetLastError()); if (mutex) CloseHandle(mutex); return 1; }
     Log(L"tray-bat: started");
+    SetDiskOff();
+    SetScreenOff(SCREEN_OFF_DEFAULT);
     Update(TRUE);
     SetTimer(T.hwnd, 1, 30000, NULL);
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }

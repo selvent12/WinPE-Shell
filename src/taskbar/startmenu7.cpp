@@ -384,8 +384,15 @@ static bool PinsWrite(const wchar_t *section, const std::vector<std::wstring> &i
 {
     std::wstring f = PinsFileWrite();
     if (f.empty()) { LOG(TEXT("pins: no writable pins_file")); return false; }
-    if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) {     // new file: UTF-16 so names keep any letter
-        HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    // written to a copy that then replaces the file: a stick pulled out meanwhile leaves the old pins, not half a file
+    std::wstring tmp = f + L".tmp";
+    if (GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!CopyFileW(f.c_str(), tmp.c_str(), FALSE)) {
+            LOG(FmtString(TEXT("pins: copy to %s failed (%lu)"), tmp.c_str(), GetLastError()));
+            return false;
+        }
+    } else {     // new file: UTF-16 so names keep any letter
+        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) {
             static const wchar_t hdr[] = L"\xFEFF; WinPE-Shell pins (Start menu: right click, Pin to Start / Pin to taskbar)\r\n";
             DWORD w; WriteFile(h, hdr, (DWORD)(wcslen(hdr) * sizeof(wchar_t)), &w, NULL); CloseHandle(h);
@@ -394,7 +401,10 @@ static bool PinsWrite(const wchar_t *section, const std::vector<std::wstring> &i
     std::vector<wchar_t> ms;
     for (const std::wstring &s : items) { ms.insert(ms.end(), s.begin(), s.end()); ms.push_back(0); }
     ms.push_back(0);
-    BOOL ok = WritePrivateProfileSectionW(section, ms.data(), f.c_str());
+    BOOL ok = WritePrivateProfileSectionW(section, ms.data(), tmp.c_str());
+    WritePrivateProfileStringW(NULL, NULL, NULL, tmp.c_str());      // flush the profile cache
+    ok = ok && MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok) DeleteFileW(tmp.c_str());
     LOG(FmtString(TEXT("pins: [%s] %d entries -> %s%s"), section, (int)items.size(), f.c_str(), ok ? TEXT("") : TEXT(" FAILED")));
     return ok != FALSE;
 }
