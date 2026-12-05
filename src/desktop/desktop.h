@@ -88,6 +88,8 @@ void SaveDesktopLayout(HWND hwndList);
 // the next item renamed right after a New > ... command of the desktop menu goes to this screen point
 void ExpectNewDesktopItemAt(HWND hwndList, POINT screen);
 void PlaceNewDesktopItem(HWND hwndList, int item);
+void DesktopLayoutChanged(HWND hwndList);
+extern bool g_desktopDragging;      // icons are being dragged from the desktop (SHDoDragDrop loop)
 
 typedef struct DesktopShellView : public ExtMultiContextMenuHandlerT<SubclassedWindow> {
     typedef ExtMultiContextMenuHandlerT<SubclassedWindow> super;
@@ -101,9 +103,12 @@ typedef struct DesktopShellView : public ExtMultiContextMenuHandlerT<SubclassedW
     // drag of desktop icons started here (DragSelection): a drop on an empty place of the desktop or on the dragged
     // items themselves only moves the icons (DesktopDropTarget asks), any other drop goes to the shell view
     bool    IsIconMoveDrop(POINTL pt, DWORD keys);
+    bool    IsRightIconDrop(POINTL pt);
     void    MoveDraggedIcons(POINTL pt);
 protected:
+    bool    IsIconSpot(POINTL pt);
     bool    _dragSelf = false;
+    bool    _dragRight = false;
     POINT   _dragStart = { 0, 0 };
     std::vector<LPITEMIDLIST> _dragPidls;
     std::vector<POINT> _dragPts;
@@ -170,7 +175,12 @@ struct DesktopWindow : public PreTranslateWindow, public IShellBrowserImpl {
     // every icon back in its first place. In the registry, so in RAM: gone when the PE restarts.
     virtual HRESULT STDMETHODCALLTYPE GetViewStateStream(DWORD grfMode, LPSTREAM *ppStrm)
     {
-        *ppStrm = SHOpenRegStream2W(HKEY_CURRENT_USER, L"Software\\MyPE\\WinPE-Shell\\Desktop", L"ViewState", grfMode);
+        // per display scale and screen size: pixel positions of one do not fit another
+        HDC dc = ::GetDC(NULL);
+        WCHAR name[64];
+        swprintf_s(name, L"ViewState-%d-%dx%d", dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        if (dc) ::ReleaseDC(NULL, dc);
+        *ppStrm = SHOpenRegStream2W(HKEY_CURRENT_USER, L"Software\\MyPE\\WinPE-Shell\\Desktop", name, grfMode);
         return *ppStrm ? S_OK : E_FAIL;
     }
 

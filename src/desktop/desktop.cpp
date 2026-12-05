@@ -625,6 +625,10 @@ LRESULT DesktopWindow::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
         break;
 
     case PM_WPS_RESTART_SHELL: {
+        if (g_desktopDragging) {    // the drag loop runs on this thread and still uses the desktop view: later
+            SetTimer(_hwnd, ID_TIMER_RES_RESTART, 1000, NULL);
+            return 0;
+        }
         // "Restart shell": clean exit (as the taskbar's terminate command), the launcher restarts the shell.
         g_restart_requested = true;     // exit code WPS_EXIT_RESTART_REQUESTED (explorer.cpp)
         HANDLE guard = CreateThread(NULL, 0, ShellExitGuard, NULL, 0, NULL);
@@ -738,9 +742,32 @@ static LPARAM DesktopIconSpacing(HWND lv)
 // fit 175%: going back to 150% brings the 150% layout back). In the registry, i.e. in RAM until the PE restarts.
 #define ID_TIMER_RESTORE_POSITIONS 816
 static std::map<std::wstring, POINT> s_refreshPos;
+bool g_desktopDragging = false;
 static bool s_refreshArmed = false, s_refreshEmptied = false;
 static bool s_layoutPending = false;    // new desktop: take the positions from the saved layout
+static bool s_restorePending = false;   // the restore timer runs: the view may still fill the list in batches
+static std::wstring s_layoutKey;        // cell and screen size the positions in the list were made for ("": none)
+static DWORD s_appliedCell = 0;         // icon cell this code gave the list last
 static int s_refreshTicks = 0, s_refreshLastCount = -1;
+
+// item keys: the label, a tab and a number for the 2nd, 3rd ... item with the same label (a.txt / a.lnk with extensions
+// hidden, a shortcut on the user and on the public desktop): a file name has no tab
+static std::vector<std::wstring> DesktopItemKeys(HWND lv)
+{
+    std::vector<std::wstring> keys;
+    std::map<std::wstring, int> seen;
+    int n = ListView_GetItemCount(lv);
+    WCHAR name[MAX_PATH];
+    for (int i = 0; i < n; ++i) {
+        name[0] = 0;
+        ListView_GetItemText(lv, i, 0, name, MAX_PATH);
+        std::wstring k = name;
+        int c = name[0] ? ++seen[k] : 0;
+        if (c > 1) k += L"\t" + std::to_wstring(c);
+        keys.push_back(k);
+    }
+    return keys;
+}
 
 static std::wstring DesktopLayoutKey(HWND lv)
 {
@@ -787,28 +814,37 @@ void PlaceNewDesktopItem(HWND lv, int item)
         y = oy + (int)floor((double)(y - oy) / cy + 0.5) * cy;
     }
     ListView_SetItemPosition32(lv, item, x, y);
+    DesktopLayoutChanged(lv);
 }
 
 // called before the cell size or the list size changes (key of the old layout) and when the shell restarts
+// Only when the positions in the list were made for the current cell and screen size: after a change the list keeps the
+// old positions until the user moves an icon (DesktopLayoutChanged), and they must not replace the layout of the new size.
 void SaveDesktopLayout(HWND lv)
 {
     if (!lv || s_layoutPending || ListView_GetItemCount(lv) <= 0)   // pending: the saved layout is not back yet
         return;
     std::wstring key = DesktopLayoutKey(lv);
+    if (key != s_layoutKey)
+        return;
     RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
     HKEY hk;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) != ERROR_SUCCESS)
         return;
-    int n = ListView_GetItemCount(lv);
-    WCHAR name[MAX_PATH];
-    for (int i = 0; i < n; ++i) {
+    std::vector<std::wstring> keys = DesktopItemKeys(lv);
+    for (int i = 0; i < (int)keys.size(); ++i) {
         POINT pt;
-        name[0] = 0;
-        ListView_GetItemText(lv, i, 0, name, MAX_PATH);
-        if (name[0] && ListView_GetItemPosition(lv, i, &pt))
-            RegSetValueExW(hk, name, 0, REG_BINARY, (const BYTE *)&pt, sizeof(pt));
+        if (!keys[i].empty() && ListView_GetItemPosition(lv, i, &pt))
+            RegSetValueExW(hk, keys[i].c_str(), 0, REG_BINARY, (const BYTE *)&pt, sizeof(pt));
     }
     RegCloseKey(hk);
+}
+
+// the user placed icons: the positions now belong to the current cell and screen size
+void DesktopLayoutChanged(HWND lv)
+{
+    if (!s_layoutPending)
+        s_layoutKey = DesktopLayoutKey(lv);
 }
 
 static void LoadDesktopLayout(HWND lv, std::map<std::wstring, POINT> &pos)
@@ -831,14 +867,11 @@ static void LoadDesktopLayout(HWND lv, std::map<std::wstring, POINT> &pos)
 static void SnapshotIconPositions(HWND lv)
 {
     s_refreshPos.clear();
-    int n = ListView_GetItemCount(lv);
-    WCHAR name[MAX_PATH];
-    for (int i = 0; i < n; ++i) {
+    std::vector<std::wstring> keys = DesktopItemKeys(lv);
+    for (int i = 0; i < (int)keys.size(); ++i) {
         POINT pt;
-        name[0] = 0;
-        ListView_GetItemText(lv, i, 0, name, MAX_PATH);
-        if (name[0] && ListView_GetItemPosition(lv, i, &pt))
-            s_refreshPos[name] = pt;
+        if (!keys[i].empty() && ListView_GetItemPosition(lv, i, &pt))
+            s_refreshPos[keys[i]] = pt;
     }
 }
 
@@ -851,16 +884,17 @@ static void RestoreIconPositions(HWND lv)
         return;
     }
     KillTimer(lv, ID_TIMER_RESTORE_POSITIONS);
+    s_restorePending = false;
+    s_refreshArmed = false;     // also after a WM_SETREDRAW(FALSE) that never got its TRUE
     if (s_layoutPending) {      // the cell size is final now
         s_layoutPending = false;
         s_refreshPos.clear();
         LoadDesktopLayout(lv, s_refreshPos);
+        s_layoutKey = DesktopLayoutKey(lv);     // the saved layout of this size, or the first arrangement of the view
     }
-    WCHAR name[MAX_PATH];
-    for (int i = 0; i < n; ++i) {
-        name[0] = 0;
-        ListView_GetItemText(lv, i, 0, name, MAX_PATH);
-        auto it = s_refreshPos.find(name);
+    std::vector<std::wstring> keys = DesktopItemKeys(lv);
+    for (int i = 0; i < (int)keys.size(); ++i) {
+        auto it = s_refreshPos.find(keys[i]);
         POINT cur;
         if (it != s_refreshPos.end() && ListView_GetItemPosition(lv, i, &cur) && (cur.x != it->second.x || cur.y != it->second.y))
             ListView_SetItemPosition32(lv, i, it->second.x, it->second.y);
@@ -868,12 +902,22 @@ static void RestoreIconPositions(HWND lv)
     s_refreshPos.clear();
 }
 
+static void StartRestoreTimer(HWND lv)
+{
+    s_refreshTicks = 0;
+    s_refreshLastCount = -1;
+    s_restorePending = true;
+    SetTimer(lv, ID_TIMER_RESTORE_POSITIONS, 250, NULL);
+}
+
 static LRESULT CALLBACK DesktopListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR)
 {
     switch (msg) {
     case WM_SETREDRAW: {
         int n = ListView_GetItemCount(hwnd);
-        if (!wp) {
+        if (s_restorePending) {
+            // the view still fills the list (in batches): the positions to put back were taken before, keep them
+        } else if (!wp) {
             if (!s_refreshArmed && n > 0) {
                 SnapshotIconPositions(hwnd);
                 s_refreshArmed = true;
@@ -884,9 +928,7 @@ static LRESULT CALLBACK DesktopListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         } else if (s_refreshArmed) {
             s_refreshArmed = false;
             if (s_refreshEmptied || n == 0) {
-                s_refreshTicks = 0;
-                s_refreshLastCount = -1;
-                SetTimer(hwnd, ID_TIMER_RESTORE_POSITIONS, 250, NULL);
+                StartRestoreTimer(hwnd);
             } else {
                 s_refreshPos.clear();
             }
@@ -902,18 +944,25 @@ static LRESULT CALLBACK DesktopListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_WINDOWPOSCHANGING: {   // new screen size: keep the layout made for the old one
         const WINDOWPOS *wpos = (const WINDOWPOS *)lp;
         RECT rc;
-        if (!(wpos->flags & SWP_NOSIZE) && GetClientRect(hwnd, &rc) && (wpos->cx != rc.right || wpos->cy != rc.bottom))
+        if (!(wpos->flags & SWP_NOSIZE) && GetClientRect(hwnd, &rc) && (wpos->cx != rc.right || wpos->cy != rc.bottom)) {
             SaveDesktopLayout(hwnd);
+            s_layoutKey.clear();        // the positions are those of the old size now
+        }
         break;
     }
     case LVM_SETICONSPACING: {
-        DWORD before = ListView_GetItemSpacing(hwnd, FALSE);
         LPARAM cell = DesktopIconSpacing(hwnd);
-        if ((DWORD)cell != before)
+        // compared with the cell given last, not with the list's spacing: the list goes back to the system spacing at
+        // every WM_SETTINGCHANGE, and nothing changed for the icons then
+        bool changed = s_appliedCell && (DWORD)cell != s_appliedCell;
+        if (changed) {
             SaveDesktopLayout(hwnd);    // layout of the old cell size (display scale changed)
+            s_layoutKey.clear();
+        }
+        s_appliedCell = (DWORD)cell;
         LRESULT res = DefSubclassProc(hwnd, msg, wp, cell);
         // the list does not erase the icons drawn at the old positions
-        if (ListView_GetItemSpacing(hwnd, FALSE) != before)
+        if (changed)
             RedrawWindow(GetParent(hwnd), NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         return res;
     }
@@ -945,12 +994,10 @@ DesktopShellView::DesktopShellView(HWND hwnd, IShellView *pShellView)
     // subclass background window
     //new BackgroundWindow(_hwndListView);
     if (_hwndListView && SetWindowSubclass(_hwndListView, DesktopListProc, 1, 0)) {
-        SendMessage(_hwndListView, LVM_SETICONSPACING, 0, 0);
         // the layout of the shell that ran before (restart), once the view has filled the list
         s_layoutPending = true;
-        s_refreshTicks = 0;
-        s_refreshLastCount = -1;
-        SetTimer(_hwndListView, ID_TIMER_RESTORE_POSITIONS, 250, NULL);
+        SendMessage(_hwndListView, LVM_SETICONSPACING, 0, 0);
+        StartRestoreTimer(_hwndListView);
     }
 
     _menu_pt = {-1, -1};
@@ -1044,6 +1091,29 @@ struct DesktopDropTarget : public IDropTarget {
             if (_helper) { POINT p = { pt.x, pt.y }; _helper->Drop(pdo, &p, DROPEFFECT_MOVE); }
             _view->MoveDraggedIcons(pt);
             *eff = DROPEFFECT_NONE;     // no file operation: the source must not delete anything
+        } else if (_view->IsRightIconDrop(pt)) {
+            if (_helperIn && _helper) { _helper->DragLeave(); _helperIn = false; }
+            HMENU m = CreatePopupMenu();
+            AppendMenu(m, MF_STRING, 1, TEXT("&Move here"));
+            AppendMenu(m, MF_STRING, 2, TEXT("&Copy here"));
+            AppendMenu(m, MF_STRING, 3, TEXT("Create &shortcuts here"));
+            AppendMenu(m, MF_SEPARATOR, 0, NULL);
+            AppendMenu(m, MF_STRING, 4, TEXT("Cancel"));
+            SetMenuDefaultItem(m, 1, FALSE);
+            UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, _hwnd, NULL);
+            DestroyMenu(m);
+            if (cmd == 2 || cmd == 3) {     // the view copies ("x - Copy") or makes the shortcuts
+                DWORD k = MK_LBUTTON | MK_CONTROL | (cmd == 3 ? MK_SHIFT : 0), e = *eff;
+                if (!_innerIn) _inner->DragEnter(pdo, k, pt, &e);
+                else _inner->DragOver(k, pt, &e);
+                _innerIn = false;
+                *eff &= (cmd == 2 ? DROPEFFECT_COPY : DROPEFFECT_LINK);
+                hr = *eff ? _inner->Drop(pdo, k, pt, eff) : (_inner->DragLeave(), S_OK);
+            } else {
+                Leave();
+                if (cmd == 1) _view->MoveDraggedIcons(pt);
+                *eff = DROPEFFECT_NONE;
+            }
         } else {
             if (!_innerIn) {
                 if (_helperIn && _helper) { _helper->DragLeave(); _helperIn = false; }
@@ -1060,7 +1130,7 @@ struct DesktopDropTarget : public IDropTarget {
 private:
     HRESULT Over(DWORD keys, POINTL pt, DWORD *eff, bool enter)
     {
-        if (_view->IsIconMoveDrop(pt, keys)) {
+        if (_view->IsIconMoveDrop(pt, keys) || _view->IsRightIconDrop(pt)) {   // the drop is ours: the view would refuse (same folder)
             if (_innerIn) { _inner->DragLeave(); _innerIn = false; }
             *eff &= DROPEFFECT_MOVE;
             POINT p = { pt.x, pt.y };
@@ -1108,10 +1178,23 @@ bool DesktopShellView::InitDragDrop()
     return false;
 }
 
+// Ctrl (copy) or Alt (shortcut) held: the view's drop makes "x - Copy" or a shortcut, as in Explorer
 bool DesktopShellView::IsIconMoveDrop(POINTL pt, DWORD keys)
 {
-    if (!_dragSelf || (keys & MK_RBUTTON))
+    if (!_dragSelf || _dragRight || (keys & (MK_RBUTTON | MK_CONTROL | MK_ALT)))
         return false;
+    return IsIconSpot(pt);
+}
+
+// a right drag of desktop icons ends here: on an empty place (or on the dragged items) the menu of Explorer, where
+// "Move here" only moves the icons; the view would move the files into their own folder
+bool DesktopShellView::IsRightIconDrop(POINTL pt)
+{
+    return _dragSelf && _dragRight && IsIconSpot(pt);
+}
+
+bool DesktopShellView::IsIconSpot(POINTL pt)
+{
     POINT cl = { pt.x, pt.y };
     ScreenToClient(_hwndListView, &cl);
     LVHITTESTINFO hit = { 0 };
@@ -1137,6 +1220,7 @@ void DesktopShellView::MoveDraggedIcons(POINTL pt)
         fv->Release();
     }
     _pShellView->SaveViewState();   // into DesktopWindow::GetViewStateStream: kept by a refresh
+    DesktopLayoutChanged(_hwndListView);
 }
 
 
@@ -1399,6 +1483,9 @@ static BOOL UpdateWallpaper()
 LRESULT DesktopShellView::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
 {
     switch (nmsg) {
+    case WM_DESTROY:
+        if (_hwndListView) RevokeDragDrop(_hwndListView);   // releases DesktopDropTarget and the view's drop target
+        break;
     case WM_TIMER: {
         UINT tid = (UINT)wparam;
         if (tid == ID_TIMER_ADJUST_ICONPOSITION) {
@@ -1524,10 +1611,13 @@ void DesktopShellView::DragSelection(POINT start, bool right)
     }
 
     _dragStart = start;
-    _dragSelf = !right;     // right button: the drop target shows its menu (Copy / Move / Create shortcut here)
+    _dragSelf = true;
+    _dragRight = right;     // right button: a menu at the drop (Move / Copy / Create shortcuts here)
+    g_desktopDragging = true;   // a shell restart waits: the drag loop still uses this object
     DWORD effect = DROPEFFECT_NONE;
     SHDoDragDrop(_hwnd, pdo, NULL, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect);
-    _dragSelf = false;
+    g_desktopDragging = false;
+    _dragSelf = _dragRight = false;
     pdo->Release();
     for (LPITEMIDLIST p : _dragPidls)
         CoTaskMemFree(p);
@@ -1589,6 +1679,16 @@ static void SetContextMenuSite(IContextMenu *pcm, IUnknown *site)
         ows->SetSite(site);
         ows->Release();
     }
+}
+
+static bool IsSubmenuCommand(HMENU hmenu, UINT id)
+{
+    for (int i = 0, n = GetMenuItemCount(hmenu); i < n; ++i) {
+        HMENU sub = GetSubMenu(hmenu, i);
+        if (sub && GetMenuState(sub, id, MF_BYCOMMAND) != (UINT)-1)
+            return true;
+    }
+    return false;
 }
 
 static HRESULT DoInvokeCommand(HWND hwnd, IContextMenu *pcm, UINT idCmd)
@@ -1949,6 +2049,11 @@ HRESULT DesktopShellView::DoDesktopContextMenu(int x, int y)
     if (JCFG3_DEF("JS_DESKTOP", "cascademenu", "WinXNew", TEXT("")).ToString() != TEXT("")) {
         hmenuNew = GetWinXNewContextMenu();
         if (!hmenuNew) {
+            _pcmMap.clear();
+            SetContextMenuSite(_cm_ifs._pctxmenu, NULL);
+            _cm_ifs._pctxmenu->Release();
+            if (cmNew_ifs._pctxmenu) cmNew_ifs._pctxmenu->Release();
+            DestroyMenu(hmenuSV);
             return S_FALSE;
         }
         _pcmMenuMap[hmenuNew] = &cmNew_ifs;
@@ -1980,6 +2085,7 @@ HRESULT DesktopShellView::DoDesktopContextMenu(int x, int y)
         SetMenuCursorPos(-1, -1);
         RunShellMenu(_hwnd, idCmd);
     } else if (idCmd) {
+        UINT idCmd0 = idCmd;
         IContextMenu *pcm = _cm_ifs._pctxmenu;
         String menuname;
         WCHAR namebuffer[MAX_PATH + 1] = { 0 };
@@ -1987,9 +2093,11 @@ HRESULT DesktopShellView::DoDesktopContextMenu(int x, int y)
             pcm = cmNew_ifs._pctxmenu;
             idCmd -= FCIDM_WINXNEW;
         }
-        POINT pt = { x, y };   // screen point of the click, (-1, -1) from the keyboard
-        if (x != -1 || y != -1)
-            ExpectNewDesktopItemAt(_hwndListView, pt);  // New > ...: the new item goes there
+        // New > ... (a submenu command; Paste, Undo ... are on the first level): the new item goes where the menu was
+        // opened with the mouse, (-1, -1) from the keyboard
+        POINT pt = { x, y };
+        if ((x != -1 || y != -1) && IsSubmenuCommand(hmenu, idCmd0))
+            ExpectNewDesktopItemAt(_hwndListView, pt);
         DoInvokeCommand(_hwnd, pcm, idCmd);
         if (pcm != cmNew_ifs._pctxmenu) {
             SetMenuCursorPos(-1, -1);
