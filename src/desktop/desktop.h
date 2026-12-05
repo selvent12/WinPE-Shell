@@ -83,6 +83,12 @@ protected:
 */
 
 /// subclassed ShellView window
+// desktop icon layout (desktop.cpp): saved per icon cell size and screen size, put back by a new desktop
+void SaveDesktopLayout(HWND hwndList);
+// the next item renamed right after a New > ... command of the desktop menu goes to this screen point
+void ExpectNewDesktopItemAt(HWND hwndList, POINT screen);
+void PlaceNewDesktopItem(HWND hwndList, int item);
+
 typedef struct DesktopShellView : public ExtMultiContextMenuHandlerT<SubclassedWindow> {
     typedef ExtMultiContextMenuHandlerT<SubclassedWindow> super;
 
@@ -91,13 +97,24 @@ typedef struct DesktopShellView : public ExtMultiContextMenuHandlerT<SubclassedW
 
     POINT   GetMenuCursorPos();
     void    SetMenuCursorPos(LONG x, LONG y);
+
+    // drag of desktop icons started here (DragSelection): a drop on an empty place of the desktop or on the dragged
+    // items themselves only moves the icons (DesktopDropTarget asks), any other drop goes to the shell view
+    bool    IsIconMoveDrop(POINTL pt, DWORD keys);
+    void    MoveDraggedIcons(POINTL pt);
 protected:
+    bool    _dragSelf = false;
+    POINT   _dragStart = { 0, 0 };
+    std::vector<LPITEMIDLIST> _dragPidls;
+    std::vector<POINT> _dragPts;
+
     IShellView *_pShellView;
 
     LRESULT WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam);
     int     Command(int id, int code);
     int     Notify(int id, NMHDR *pnmh);
     bool    InitDragDrop();
+    void    DragSelection(POINT start, bool right);
     void    Refresh();
     bool    DoContextMenu(int x, int y);
     HBITMAP SHLoadDIBitmap(LPCTSTR szFileName, int *pnWidth, int *pnHeight);
@@ -147,6 +164,14 @@ struct DesktopWindow : public PreTranslateWindow, public IShellBrowserImpl {
     virtual HRESULT STDMETHODCALLTYPE GetControlWindow(UINT id, HWND *lphwnd)
     {
         return E_NOTIMPL;
+    }
+
+    // the shell view keeps its state here (icon positions moved by the user, view settings); without it a refresh put
+    // every icon back in its first place. In the registry, so in RAM: gone when the PE restarts.
+    virtual HRESULT STDMETHODCALLTYPE GetViewStateStream(DWORD grfMode, LPSTREAM *ppStrm)
+    {
+        *ppStrm = SHOpenRegStream2W(HKEY_CURRENT_USER, L"Software\\MyPE\\WinPE-Shell\\Desktop", L"ViewState", grfMode);
+        return *ppStrm ? S_OK : E_FAIL;
     }
 
     virtual HRESULT STDMETHODCALLTYPE SendControlMsg(UINT id, UINT uMsg, WPARAM wParam, LPARAM lParam, LRESULT *pret)
