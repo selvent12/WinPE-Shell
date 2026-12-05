@@ -9,8 +9,8 @@ WinPE-Shell is a fork of the shell part of [PExplorer](https://github.com/slorel
 by slorelee), itself based on the ReactOS Explorer. It is built entirely from source with the Microsoft build tools;
 no prebuilt third-party binaries are used.
 
-> Status (v0.1.1): works in our own WinPE build (VMware; real hardware: AMD GPU with two monitors, Realtek Ethernet;
-> Wi-Fi tested in a VM with a USB Wi-Fi adapter). No fixed
+> Status (v0.1.2): works in our own WinPE build (VMware; real hardware: AMD GPU with two monitors, Realtek Ethernet,
+> laptops with Intel 12th gen and Core Ultra CPUs; Wi-Fi tested in a VM with a USB Wi-Fi adapter). No fixed
 > folder: every program finds its configuration and logs next to its own exe (`<exe dir>\config`, `<exe dir>\logs`).
 
 ![Start menu, Windows 11 look](docs/img/startmenu-win11.jpg)
@@ -35,6 +35,11 @@ Screenshots: WinPE 26H2 in a VM at 150 % scale (`"style": "win11"`, the right co
 
 ### Shell (`WinPE-Shell.exe`)
 - Desktop with icons, wallpaper or solid colour, the standard shell view menus (View, Sort by, Refresh, Paste, New).
+- Desktop that works like the Windows one: icons can be moved by drag (right drag: Move / Copy / Create shortcuts
+  here; Ctrl copies, Alt makes shortcuts), files dropped from a file manager or onto a desktop folder / the Recycle
+  Bin, New > Folder / Text Document renames the new item at once where the menu was opened, F2, copy / paste, Delete.
+  Icon positions are kept across a refresh (F5) and a shell restart, one layout for each display scale and screen
+  size (in the registry, so in RAM in WinPE). Icon spacing follows the real icon size and label font.
 - Taskbar with Start button, quick launch, task buttons, notification area and clock.
 - **Windows 11 look** (`JS_TASKBAR.style = "win11"`): icon-only task buttons with rounded hover / active backgrounds
   and a running indicator, Windows logo Start button, Segoe UI clock, icons left (default) or centered.
@@ -66,7 +71,7 @@ Screenshots: WinPE 26H2 in a VM at 150 % scale (`"style": "win11"`, the right co
 | `WinPE-ShellUI calendar` | Calendar above the clock: time, long date, month view (Esc or a click elsewhere closes it) |
 | `WinPE-ShellUI snip [/now]` | Snipping tool: New (rectangular / full-screen snip), Save As (PNG, JPEG, BMP), Copy; the snip goes to the clipboard. `/now` = snip at once (Print Screen) |
 | `WinPE-ShellUI dim <20..100>` | Dims the screen when its brightness cannot be set (no WMI panel / DDC/CI): gamma ramp of the display driver (no extra memory), else a click-through dimming layer (without DWM it costs 4 bytes of RAM per pixel while the screen is dimmed: about 8 MB for 1920x1080, 33 MB for 3840x2160). `100` ends it. The Display window's brightness row uses it for such monitors |
-| `WinPE-ShellUI tray-bat` | Battery icon in the tray (charge, charging / plugged in / time left); ends at once on a PC without a battery |
+| `WinPE-ShellUI tray-bat` | Battery icon in the tray (charge, charging / plugged in / time left; menu "On battery, turn off screen after"); on battery the screen turns off after 15 min and the disks after 30 min; the Windows battery icon is hidden while it runs; ends at once on a PC without a battery |
 | `WinPE-ShellUI bitlocker [X:] [/check]` | Unlocks BitLocker drives: locked drives, password, 48-digit recovery key or a key file (.BEK, "Key file..."); shows which of these unlock the selected drive and the recovery key ID (the one listed in the Microsoft account / company portal; drives encrypted by Windows itself have TPM + recovery key, and the TPM does not unlock in WinPE). BitLocker WMI through PowerShell; the secret goes on standard input, never on a command line or into a log. `/check` = only if a drive is locked (start-up step) |
 
 **Display window**: monitors drawn by their real position; Extend / Duplicate / only display N; per display
@@ -248,7 +253,7 @@ All files below are **Microsoft files from the ADK or from the matching `install
 
 ## 6. Changes compared with upstream
 Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19). Releases: **v0.1.0** = 01-16,
-**v0.1.1** = 01-19 (see [Releases](https://github.com/selvent12/WinPE-Shell/releases)).
+**v0.1.1** = 01-19, **v0.1.2** = 01-21 (see [Releases](https://github.com/selvent12/WinPE-Shell/releases)).
 - **01-06** VS 2022 (v143) + Windows 11 SDK; no `-install` (no `Winlogon\Shell` write); no `Run`/`RunOnce` processing;
   no `wsock32`; empty / not-ready drives as empty folders; x64 clean (truncation warnings are errors).
 - **07** Desktop context menu (Display settings, System properties, Open command window here, Restart shell, Restart,
@@ -286,6 +291,19 @@ Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19). Releases:
   default, restores the page protection and flushes the instruction cache; `net off /boot` no longer makes the desktop
   wait (with a Wi-Fi adapter it took 60 s) - background `net off /finish`, a second stop pass for a manual `net off`,
   Wi-Fi services disabled at boot (`bootDisabled`) and still verified.
+- **20** Laptops (v0.1.2): desktop icon spacing from the real icon size and label font (it was the system default,
+  too wide at high scale); one battery icon (the Windows one is hidden while `tray-bat` runs); on battery the screen
+  turns off after 15 min (menu "On battery, turn off screen after") and the disks after 30 min, no dimming; no false
+  "charging" when the charge state is unknown; the snipping tool fails cleanly when the capture fails; the pins file is
+  written to a temporary file and then replaced.
+- **21** Desktop like Windows (v0.1.2): the shell view ignores icon drags when it is not hosted by Explorer, so the
+  shell starts them; a drop on an empty place moves only the icons (right drag: Move / Copy / Create shortcuts here,
+  Ctrl / Alt copy or make shortcuts), any other drop goes to Windows (folders, Recycle Bin, other programs); the
+  desktop accepts dropped files again (drop target registered on its list); icon positions kept across a refresh and
+  a shell restart (scale or resolution change), one layout for each icon cell and screen size; New > ... renames the
+  new item at once (the menu has the view as its site) and places it where the menu was opened;
+  `IShellBrowser::GetViewStateStream`; a shell restart waits while icons are dragged; review fixes (equal labels,
+  menu and drop target cleanup).
 
 ## 7. License and credits
 - Shell (`src/`): GNU LGPL 2.1 or later, as the upstream sources. Descends from the **ReactOS Explorer** (Copyright the
