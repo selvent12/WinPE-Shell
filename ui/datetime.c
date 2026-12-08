@@ -13,6 +13,7 @@
  * WinPE starts in Pacific Standard Time: without a time zone the clock of the PC is shown as if it were PST.
  * Log: "datetime: ...".
  */
+#define _CRT_RAND_S             /* rand_s: the SNTP request nonce */
 #include "shellui.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -93,16 +94,29 @@ static BOOL SntpSync(const wchar_t *server, LONGLONG *offsetMs, wchar_t *err, si
         int tries;
         if (s == INVALID_SOCKET) continue;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof(to));
+        /* connected: datagrams from any other address are dropped by the stack */
+        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen)) { closesocket(s); continue; }
         for (tries = 0; tries < 2 && !ok; tries++) {
             ULONGLONG t0, t1, t2, t3;
             LONGLONG off;
+            BYTE nonce[8];
+            unsigned int r1 = 0, r2 = 0;
+            static const BYTE zero[8] = { 0 };
             ZeroMemory(pkt, sizeof(pkt));
             pkt[0] = 0x23;          /* LI 0, version 4, mode 3 (client) */
+            /* random transmit timestamp: the answer must echo it as its originate timestamp (RFC 4330 / 5905) */
+            rand_s(&r1); rand_s(&r2);
+            memcpy(nonce, &r1, 4); memcpy(nonce + 4, &r2, 4);
+            memcpy(pkt + 40, nonce, 8);
             t0 = NowFt();
-            if (sendto(s, (const char *)pkt, 48, 0, ai->ai_addr, (int)ai->ai_addrlen) != 48) break;
+            if (send(s, (const char *)pkt, 48, 0) != 48) break;
             if (recv(s, (char *)pkt, 48, 0) < 48) { _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' did not answer (UDP port 123).", server); continue; }
             t3 = NowFt();
-            if ((pkt[0] & 7) != 4 || pkt[1] == 0 || pkt[1] > 15) { _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' sent an invalid answer (stratum %u).", server, pkt[1]); continue; }
+            if (memcmp(pkt + 24, nonce, 8)) { _snwprintf_s(err, cch, _TRUNCATE, L"The answer of '%s' does not belong to the request (ignored).", server); continue; }
+            if ((pkt[0] & 7) != 4 || (pkt[0] >> 6) == 3 || pkt[1] == 0 || pkt[1] > 15 || !memcmp(pkt + 32, zero, 8) || !memcmp(pkt + 40, zero, 8)) {
+                _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' sent an invalid or unsynchronized answer (stratum %u).", server, pkt[1]);
+                continue;
+            }
             t1 = NtpToFt(pkt + 32); t2 = NtpToFt(pkt + 40);
             off = ((LONGLONG)(t1 - t0) + (LONGLONG)(t2 - t3)) / 2;
             {

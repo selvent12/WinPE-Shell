@@ -24,6 +24,7 @@
 #define MAXITEMS   25
 #define MAXTEXT    (256 * 1024)          /* characters kept of one text item */
 #define MAXPIC     (32 * 1024 * 1024)    /* bytes kept of one picture (DIB) */
+#define MAXPICALL  (96 * 1024 * 1024)    /* all pictures together (X: is in RAM as well) */
 enum { HK_QUICK = 1, HK_CLIP = 2 };
 
 typedef struct {
@@ -47,6 +48,44 @@ static struct {
 static int GS(double v) { return (int)(v * G.s + 0.5); }
 
 /* ---------------------------------------------------------------- history store */
+
+/* the pixels of a CF_DIB, or NULL when the header does not describe a picture that fits in the data (any program can
+   put anything on the clipboard: never trust it) */
+static const BYTE *DibBits(const BYTE *dib, SIZE_T cb)
+{
+    const BITMAPINFOHEADER *h = (const BITMAPINFOHEADER *)dib;
+    ULONGLONG off, stride, hh, colors;
+    if (!dib || cb < sizeof(BITMAPINFOHEADER)) return NULL;
+    if (h->biSize != sizeof(BITMAPINFOHEADER) && h->biSize != sizeof(BITMAPV4HEADER) && h->biSize != sizeof(BITMAPV5HEADER)) return NULL;
+    if (h->biSize > cb || h->biPlanes != 1 || h->biWidth <= 0 || h->biWidth > 32768 || h->biHeight == 0) return NULL;
+    hh = h->biHeight < 0 ? (ULONGLONG)(-(LONGLONG)h->biHeight) : (ULONGLONG)h->biHeight;
+    if (hh > 32768) return NULL;
+    switch (h->biBitCount) { case 1: case 4: case 8: case 16: case 24: case 32: break; default: return NULL; }
+    if (h->biCompression != BI_RGB && h->biCompression != BI_BITFIELDS) return NULL;
+    if (h->biClrUsed > 256) return NULL;
+    colors = h->biClrUsed ? h->biClrUsed : (h->biBitCount <= 8 ? (1u << h->biBitCount) : 0);
+    off = h->biSize + colors * sizeof(RGBQUAD) + (h->biCompression == BI_BITFIELDS && h->biSize == sizeof(BITMAPINFOHEADER) ? 12 : 0);
+    stride = (((ULONGLONG)h->biWidth * h->biBitCount + 31) / 32) * 4;
+    if (off + stride * hh > cb) return NULL;
+    return dib + off;
+}
+
+/* programs (password managers ...) mark secrets: not kept, as in Windows */
+static BOOL ClipboardPrivate(void)
+{
+    static UINT excl, hist;
+    if (!excl) excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    if (!hist) hist = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    if (excl && IsClipboardFormatAvailable(excl)) return TRUE;
+    if (hist && IsClipboardFormatAvailable(hist)) {
+        HANDLE h = GetClipboardData(hist);
+        const DWORD *v = h && GlobalSize(h) >= sizeof(DWORD) ? (const DWORD *)GlobalLock(h) : NULL;
+        BOOL no = v && *v == 0;
+        if (v) GlobalUnlock(h);
+        if (no) return TRUE;
+    }
+    return FALSE;
+}
 
 static void FreeItem(ClipItem *it)
 {
@@ -80,6 +119,11 @@ static void AddItem(ClipItem *it)
     memmove(&G.items[1], &G.items[0], G.n * sizeof(ClipItem));
     G.items[0] = *it;
     G.n++;
+    {   /* pictures together at most MAXPICALL: the oldest ones go */
+        SIZE_T all = 0;
+        for (i = 0; i < G.n; i++) all += G.items[i].cbDib;
+        for (i = G.n - 1; i > 0 && all > MAXPICALL; i--) if (G.items[i].dib) { all -= G.items[i].cbDib; RemoveItem(i); }
+    }
 }
 
 static void Record(void)
@@ -88,6 +132,7 @@ static void Record(void)
     ZeroMemory(&it, sizeof(it));
     if (G.ignoreNext) { G.ignoreNext = FALSE; return; }      /* our own paste from the history */
     if (!OpenClipboard(G.agent)) return;
+    if (ClipboardPrivate()) { CloseClipboard(); Log(L"clipboard: item marked private, not kept"); return; }
     if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         const wchar_t *p = h ? (const wchar_t *)GlobalLock(h) : NULL;
@@ -103,7 +148,7 @@ static void Record(void)
         HANDLE h = GetClipboardData(CF_DIB);
         const BYTE *p = h ? (const BYTE *)GlobalLock(h) : NULL;
         SIZE_T cb = h ? GlobalSize(h) : 0;
-        if (p && cb > sizeof(BITMAPINFOHEADER) && cb <= MAXPIC) {
+        if (p && cb > sizeof(BITMAPINFOHEADER) && cb <= MAXPIC && DibBits(p, cb)) {
             it.dib = (BYTE *)malloc(cb);
             if (it.dib) { memcpy(it.dib, p, cb); it.cbDib = cb; }
         }
@@ -146,16 +191,14 @@ static HBITMAP Thumb(const ClipItem *it, int maxw, int maxh, int *tw, int *th)
 {
     const BITMAPINFO *bi = (const BITMAPINFO *)it->dib;
     const BITMAPINFOHEADER *h = &bi->bmiHeader;
-    const BYTE *bits;
-    int w = h->biWidth, hh = abs(h->biHeight), colors;
+    const BYTE *bits = DibBits(it->dib, it->cbDib);
+    int w, hh;
     double s;
     HDC sdc, dc;
     HBITMAP b;
     HGDIOBJ o;
-    if (w <= 0 || hh <= 0) return NULL;
-    colors = h->biClrUsed ? (int)h->biClrUsed : (h->biBitCount <= 8 ? 1 << h->biBitCount : 0);
-    bits = it->dib + h->biSize + colors * sizeof(RGBQUAD) + (h->biCompression == BI_BITFIELDS && h->biSize == sizeof(BITMAPINFOHEADER) ? 12 : 0);
-    if (bits >= it->dib + it->cbDib) return NULL;
+    if (!bits) return NULL;
+    w = h->biWidth; hh = h->biHeight < 0 ? -h->biHeight : h->biHeight;
     s = min((double)maxw / w, (double)maxh / hh);
     if (s > 1) s = 1;
     *tw = max(1, (int)(w * s)); *th = max(1, (int)(hh * s));

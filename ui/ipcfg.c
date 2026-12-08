@@ -290,12 +290,19 @@ static void IpDescribe(const IpSet *s, wchar_t *o, size_t cch)
 
 enum { CK_ERROR = 1, CK_ASK, CK_WARN };
 
+#pragma warning(push)
+#pragma warning(disable: 4127)   /* IPCHECK_ISSUE tests its constant kind */
 /* returns TRUE when the settings may be applied; owner = NULL: no dialogs (command line), questions = yes */
 static BOOL IpCheck(HWND owner, const IpAd *ad, const IpSet *s)
 {
-    wchar_t msg[600], a[24], b[24];
-    int i, kind = 0;
-#define IPCHECK_ISSUE(k, ...) do { kind = (k); _snwprintf_s(msg, _countof(msg), _TRUNCATE, __VA_ARGS__); goto report; } while (0)
+    wchar_t msg[600], pmsg[600], a[24], b[24];
+    int i, kind = 0, pend = 0;
+    /* an error stops at once; a question or a warning is kept and asked only when no error follows, so that a "Yes"
+       does not skip the checks of the other gateways and the DNS servers */
+#define IPCHECK_ISSUE(k, ...) do { \
+        if ((k) == CK_ERROR) { kind = (k); _snwprintf_s(msg, _countof(msg), _TRUNCATE, __VA_ARGS__); goto report; } \
+        if (!pend) { pend = (k); _snwprintf_s(pmsg, _countof(pmsg), _TRUNCATE, __VA_ARGS__); } \
+    } while (0)
     if (!s->dhcp) {
         if (s->nIp == 0) IPCHECK_ISSUE(CK_ERROR, L"The adapter requires at least one IP address. Please enter one.");
         for (i = 0; i < s->nIp; i++) {
@@ -347,7 +354,9 @@ static BOOL IpCheck(HWND owner, const IpAd *ad, const IpSet *s)
             IpStr(s->ip[i], a, _countof(a));
             IPCHECK_ISSUE(CK_WARN, L"The IP address %s is in the range of Automatic Private IP Addressing (169.254.x.x), which Windows uses when no DHCP server answers. Other devices may not be reachable.", a);
         }
-    return TRUE;
+    if (!pend) return TRUE;
+    kind = pend;
+    wcscpy_s(msg, _countof(msg), pmsg);
 report:
     Log(L"ipcfg: check on '%s': %s", ad->name, msg);
     if (!owner) return kind != CK_ERROR;
@@ -357,6 +366,7 @@ report:
     return TRUE;
 #undef IPCHECK_ISSUE
 }
+#pragma warning(pop)
 
 /* ======================================================================================================== */
 /* apply                                                                                                     */

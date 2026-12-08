@@ -216,21 +216,20 @@ static BOOL OpenWithApp(const OwApp *a, BOOL always)
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     BOOL put = FALSE;
-    /* %1 / %L = the file; a command without one gets it at the end */
-    for (p = a->cmd; *p && o < _countof(cmd) - MAX_PATH - 4; p++) {
-        if (*p == L'%' && (p[1] == L'1' || p[1] == L'L' || p[1] == L'l')) {
+    wchar_t tpl[MAX_PATH * 3];
+    /* the variables of the command first (a file name with %...% in it stays as it is), then
+       %1 / %L / %V = the file; %* %2..%9 %I %D ... have no value here; a command without the file gets it at the end */
+    if (!ExpandEnvironmentStringsW(a->cmd, tpl, _countof(tpl))) wcsncpy_s(tpl, _countof(tpl), a->cmd, _TRUNCATE);
+    for (p = tpl; *p && o < _countof(cmd) - MAX_PATH - 4; p++) {
+        if (*p == L'%' && (p[1] == L'1' || p[1] == L'L' || p[1] == L'l' || p[1] == L'V' || p[1] == L'v')) {
             for (q = O.file; *q && o < _countof(cmd) - 2; q++) cmd[o++] = *q;
             p++; put = TRUE;
-        } else if (*p == L'%' && p[1] == L'*') p++;
+        } else if (*p == L'%' && p[1] == L'%') { cmd[o++] = L'%'; p++; }
+        else if (*p == L'%' && p[1] && wcschr(L"*23456789IiDdHhWwSs~", p[1])) p++;
         else cmd[o++] = *p;
     }
     cmd[o] = 0;
     if (!put) { wcscat_s(cmd, _countof(cmd), L" \""); wcscat_s(cmd, _countof(cmd), O.file); wcscat_s(cmd, _countof(cmd), L"\""); }
-    {
-        wchar_t x[MAX_PATH * 3];
-        ExpandEnvironmentStringsW(cmd, x, _countof(x));
-        wcscpy_s(cmd, _countof(cmd), x);
-    }
     wcsncpy_s(dir, _countof(dir), O.file, _TRUNCATE);
     PathRemoveFileSpecW(dir);
     ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
@@ -247,9 +246,13 @@ static BOOL OpenWithApp(const OwApp *a, BOOL always)
         HKEY k;
         _snwprintf_s(prog, _countof(prog), _TRUNCATE, L"WinPE-Shell.OpenWith.%s", PathFindFileNameW(a->exe));
         _snwprintf_s(key, _countof(key), _TRUNCATE, L"Software\\Classes\\%s\\shell\\open\\command", prog);
-        _snwprintf_s(c2, _countof(c2), _TRUNCATE, L"\"%s\" \"%%1\"", a->exe);
+        /* the registered command keeps its arguments (rundll32 ...dll,Entry %1, mmc ...); a program without one gets "%1" */
+        if (a->cmd[0] && (StrStrIW(a->cmd, L"%1") || StrStrIW(a->cmd, L"%L") || StrStrIW(a->cmd, L"%V")))
+            wcsncpy_s(c2, _countof(c2), a->cmd, _TRUNCATE);
+        else
+            _snwprintf_s(c2, _countof(c2), _TRUNCATE, L"\"%s\" \"%%1\"", a->exe);
         if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
-            RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)c2, (DWORD)((wcslen(c2) + 1) * sizeof(wchar_t)));
+            RegSetValueExW(k, NULL, 0, REG_EXPAND_SZ, (const BYTE *)c2, (DWORD)((wcslen(c2) + 1) * sizeof(wchar_t)));
             RegCloseKey(k);
         }
         _snwprintf_s(key, _countof(key), _TRUNCATE, L"Software\\Classes\\%s", O.ext);
@@ -346,7 +349,11 @@ int OpenWithWindow(int argc, wchar_t **argv)
     ZeroMemory(&O, sizeof(O));
     O.rc = 1;
     if (argc < 3 || !argv[2][0]) { Message(L"WinPE-ShellUI.exe openwith <file>"); return 2; }
-    if (!GetFullPathNameW(argv[2], MAX_PATH, O.file, NULL)) wcsncpy_s(O.file, _countof(O.file), argv[2], _TRUNCATE);
+    {
+        DWORD n = GetFullPathNameW(argv[2], MAX_PATH, O.file, NULL);
+        if (!n) wcsncpy_s(O.file, _countof(O.file), argv[2], _TRUNCATE);
+        else if (n >= MAX_PATH) { Message(L"The path of the file is too long to open it with another program."); return 1; }
+    }
     wcsncpy_s(O.ext, _countof(O.ext), PathFindExtensionW(O.file), _TRUNCATE);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     O.apps = (OwApp *)calloc(MAXAPPS, sizeof(OwApp));

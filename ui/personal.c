@@ -119,6 +119,24 @@ static BOOL KeepOnStick(HWND owner)
 }
 
 /* agent, at boot: the fit and the mode of the boot stick (the picture itself the shell finds on the stick) */
+/* the agent starts before the shell: the fit is told again once the desktop (Progman) is there, otherwise the shell
+   starts with the fit of its own configuration */
+typedef struct { wchar_t pic[MAX_PATH]; int fit; } LateWp;
+
+static DWORD WINAPI LateWallpaper(void *arg)
+{
+    LateWp *w = (LateWp *)arg;
+    int i;
+    for (i = 0; i < 240 && !FindWindowW(L"Progman", NULL); i++) Sleep(500);    /* at most 2 minutes */
+    if (i < 240) {
+        Sleep(3000);                                                            /* the desktop view is created after its frame */
+        SetWallpaper(w->pic, w->fit);
+        Log(L"personalize: fit %d told to the desktop", w->fit);
+    }
+    free(w);
+    return 0;
+}
+
 int PersonalizeApplySaved(void)
 {
     wchar_t ini[MAX_PATH], pic[MAX_PATH], theme[16];
@@ -129,8 +147,17 @@ int PersonalizeApplySaved(void)
     fit = GetPrivateProfileIntW(L"personalize", L"fit", FIT_FILL, ini);
     if (fit != FIT_FILL) {
         if ((UiStickFile(L"wallpaper.jpg", pic, _countof(pic)) && GetFileAttributesW(pic) != INVALID_FILE_ATTRIBUTES) ||
-            (UiStickFile(L"wallpaper.bmp", pic, _countof(pic)) && GetFileAttributesW(pic) != INVALID_FILE_ATTRIBUTES))
+            (UiStickFile(L"wallpaper.bmp", pic, _countof(pic)) && GetFileAttributesW(pic) != INVALID_FILE_ATTRIBUTES)) {
+            LateWp *w = (LateWp *)calloc(1, sizeof(LateWp));
+            HANDLE th;
             SetWallpaper(pic, fit);
+            if (w) {
+                wcsncpy_s(w->pic, _countof(w->pic), pic, _TRUNCATE);
+                w->fit = fit;
+                th = CreateThread(NULL, 0, LateWallpaper, w, 0, NULL);
+                if (th) CloseHandle(th); else free(w);
+            }
+        }
     }
     Log(L"personalize: settings from %s applied (fit %d, theme %s)", ini, fit, theme[0] ? theme : L"-");
     return 1;

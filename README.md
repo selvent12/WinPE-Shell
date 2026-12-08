@@ -43,8 +43,9 @@ Screenshots: WinPE 26H2 in a VM at 150 % scale (`"style": "win11"`, the right co
 - Taskbar with Start button, quick launch, task buttons, notification area and clock.
 - Task buttons as in Windows 11: the windows of one program are **grouped** on one button (`JS_TASKBAR.group_buttons`,
   default on; a second pill marks a group), **previews** of the windows above the button on hover (thumbnails, a list
-  when they do not fit; click = switch, "x" or middle click = close; `JS_TASKBAR.previews`), **middle click** on a button
-  starts a new instance of the program. Files dragged over a task button bring its window to the front; files dropped
+  when they do not fit; click = switch, "x" or middle click = close; `JS_TASKBAR.previews`; a program that does not answer
+  within 150 ms shows its icon instead), **middle click** on a button starts a new instance of the program (only programs
+  on the WinPE drive, not installers, consoles or programs that need arguments). A group button has no "x". Files dragged over a task button bring its window to the front; files dropped
   on the quick launch bar are **pinned** there.
 - Wallpaper on **every monitor** (the other monitors get the picture drawn for their size), reloaded when it is changed
   (`SPI_SETDESKWALLPAPER`, fit from `HKCU\Control Panel\Desktop`). The desktop **View** settings (icon size, auto
@@ -80,7 +81,7 @@ Screenshots: WinPE 26H2 in a VM at 150 % scale (`"style": "win11"`, the right co
 | `WinPE-ShellUI snip [/now]` | Snipping tool: New (rectangular / full-screen snip), Save As (PNG, JPEG, BMP), Copy; the snip goes to the clipboard. `/now` = snip at once (Print Screen) |
 | `WinPE-ShellUI dim <20..100>` | Dims the screen when its brightness cannot be set (no WMI panel / DDC/CI): gamma ramp of the display driver (no extra memory), else a click-through dimming layer (without DWM it costs 4 bytes of RAM per pixel while the screen is dimmed: about 8 MB for 1920x1080, 33 MB for 3840x2160). `100` ends it. The Display window's brightness row uses it for such monitors |
 | `WinPE-ShellUI tray-bat` | Battery icon in the tray (charge, charging / plugged in / time left; menu "On battery, turn off screen after"); on battery the screen turns off after 15 min and the disks after 30 min; the Windows battery icon is hidden while it runs; ends at once on a PC without a battery |
-| `WinPE-ShellUI agent` | Start-up step, runs in the background: hot keys **Win+A** (Quick settings) and **Win+V** (clipboard history); keeps the clipboard history (text and pictures, last 25, in memory only); applies the settings kept on the boot stick (time zone, touchpad, personalization); the X: RAM drive deletes without the Recycle Bin |
+| `WinPE-ShellUI agent` | Start-up step, runs in the background: hot keys **Win+A** (Quick settings) and **Win+V** (clipboard history); keeps the clipboard history (text and pictures, last 25, pictures 96 MB in all, in memory only; items marked private by password managers are not kept); applies the settings kept on the boot stick (time zone, touchpad, personalization); the X: RAM drive deletes **without the Recycle Bin** (deleting there is final, after the confirmation) |
 | `WinPE-ShellUI quick` | **Quick settings** flyout (Win+A): Network on/off, Display, Touchpad, On-screen keyboard, Date & time, Clipboard tiles; brightness and volume sliders, output device, battery |
 | `WinPE-ShellUI clipboard` | **Clipboard history** (Win+V): newest first; click or Enter pastes into the window that had the focus, Delete / "x" removes, "Clear all" |
 | `WinPE-ShellUI touchpad` | **Mouse & touchpad**: cursor speed, sensitivity, taps, two-finger scroll, scrolling direction, pinch zoom, active with a mouse; mouse pointer speed and primary button |

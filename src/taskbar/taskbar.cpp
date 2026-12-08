@@ -215,7 +215,13 @@ HBITMAP PreviewCapture(HWND h, int maxw, int maxh, int *tw, int *th)
     if (IsIconic(h) || IsHungAppWindow(h) || !GetWindowRect(h, &wr))
         return 0;
     int w = wr.right - wr.left, hh = wr.bottom - wr.top;
-    if (w <= 0 || hh <= 0 || w > 16384 || hh > 16384)
+    if (w <= 0 || hh <= 0 || w > 8192 || hh > 8192)
+        return 0;
+    // PrintWindow waits for the window's thread (WM_PRINT) on the taskbar's own thread: a program that is busy (not yet
+    // "hung" after 5 s) would freeze the shell. It must answer within 150 ms, otherwise its icon is shown instead.
+    DWORD_PTR res;
+    if (GetWindowThreadProcessId(h, NULL) != GetCurrentThreadId() &&
+        !SendMessageTimeout(h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 150, &res))
         return 0;
     double s = min((double)maxw / w, (double)maxh / hh);
     if (s > 1) s = 1;
@@ -748,6 +754,14 @@ int TaskBar::Command(int id, int code)
 bool TaskBar::CloseZone(int id, RECT *zone) const
 {
     RECT rc;
+    // a group button stands for several windows: no "x" (it would close one of them, picked by chance); the windows
+    // of the group have their own "x" in the preview
+    if (_group_buttons) {
+        TaskBarMap &m = const_cast<TaskBarMap &>(_map);
+        TaskBarMap::iterator it = m.find_id(id);
+        if (it != m.end() && it->second._groupCount > 1)
+            return false;
+    }
     if (!SendMessage(_htoolbar, TB_GETRECT, id, (LPARAM)&rc))
         return false;
     int s = DPI_SX(12), m = DPI_SX(3);
@@ -1444,8 +1458,28 @@ void TaskBar::NewInstance(TaskBarMap::iterator it)
         explorer_open_frame(SW_SHOWNORMAL);
         return;
     }
-    if (it->second._exe.empty() || !lstrcmpi(PathFindFileName(it->second._exe.c_str()), TEXT("WinPE-ShellUI.exe")))
-        return;     // unknown program; the WinPE-ShellUI tools have one window each
+    if (it->second._exe.empty())
+        return;     // unknown program
+    // programs that make no sense without their arguments, or that must not start twice (installers, consoles, the
+    // tools of WinPE-Shell with one window each); programs that are not in X: (the disks of the PC that is examined)
+    // are not started by a click either
+    static const TCHAR *const skip[] = {
+        TEXT("WinPE-ShellUI.exe"), TEXT("rundll32.exe"), TEXT("mmc.exe"), TEXT("dllhost.exe"), TEXT("conhost.exe"),
+        TEXT("setup.exe"), TEXT("setupprep.exe"), TEXT("msiexec.exe"), TEXT("wpeinit.exe"), TEXT("winpeshl.exe"),
+        TEXT("WinPE-Shell.exe"), TEXT("explorer.exe"), TEXT("osk.exe"), TEXT("dism.exe"), TEXT("sysprep.exe"),
+    };
+    const TCHAR *exe = it->second._exe.c_str(), *name = PathFindFileName(exe);
+    for (size_t i = 0; i < _countof(skip); i++)
+        if (!lstrcmpi(name, skip[i])) {
+            LOG(FmtString(TEXT("taskbar: middle click: %s is not started again"), name));
+            return;
+        }
+    TCHAR sysdrv[4] = TEXT("X:"), wd[MAX_PATH];
+    if (GetWindowsDirectory(wd, MAX_PATH) >= 2) { sysdrv[0] = wd[0]; }
+    if (_tcsnicmp(exe, sysdrv, 2)) {
+        LOG(FmtString(TEXT("taskbar: middle click: %s is not on the WinPE drive, not started"), exe));
+        return;
+    }
     HINSTANCE r = ShellExecute(_hwnd, NULL, it->second._exe.c_str(), NULL, NULL, SW_SHOWNORMAL);
     LOG(FmtString(TEXT("taskbar: middle click: new instance of %s -> %d"), it->second._exe.c_str(), (int)(INT_PTR)r));
 }
