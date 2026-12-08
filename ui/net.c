@@ -35,6 +35,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <commctrl.h>
+#include <windowsx.h>
 #include <iphlpapi.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
@@ -71,7 +72,7 @@ enum { NRC_OK = 0, NRC_NOTMANUAL = 3, NRC_BUSY = 4, NRC_NOADAPTER = 5, NRC_NOLEA
 static const GUID kNetClass = { 0x4d36e972, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 
 typedef struct { wchar_t mode[32]; wchar_t on[1024]; wchar_t off[1024]; wchar_t bootDis[256]; wchar_t dnsName[256]; DWORD wait; } NetCfg;
-typedef struct { wchar_t name[96]; wchar_t desc[160]; wchar_t ipv4[160]; wchar_t gw[48]; wchar_t dhcp[48]; wchar_t dns[100]; DWORD type; BOOL up; int nIp, nLease; } NetAdapter;
+typedef struct { wchar_t name[96]; wchar_t desc[160]; wchar_t ipv4[160]; wchar_t gw[48]; wchar_t dhcp[48]; wchar_t dns[100]; wchar_t mac[24]; DWORD type, ifIndex; BOOL up, dhcpOn; int nIp, nLease; } NetAdapter;
 
 /* ======================================================================================================== */
 /* helpers                                                                                                   */
@@ -315,7 +316,15 @@ static int NetAdapters(NetAdapter *a, int max)
         ZeroMemory(x, sizeof(*x));
         wcsncpy_s(x->name, _countof(x->name), p->FriendlyName ? p->FriendlyName : L"", _TRUNCATE);
         wcsncpy_s(x->desc, _countof(x->desc), p->Description ? p->Description : L"", _TRUNCATE);
-        x->type = p->IfType; x->up = p->OperStatus == IfOperStatusUp;
+        x->type = p->IfType; x->up = p->OperStatus == IfOperStatusUp; x->ifIndex = p->IfIndex; x->dhcpOn = p->Dhcpv4Enabled;
+        {
+            ULONG b;
+            for (b = 0; b < p->PhysicalAddressLength && b < 8; b++) {
+                wchar_t hx[4];
+                _snwprintf_s(hx, _countof(hx), _TRUNCATE, b ? L"-%02X" : L"%02X", p->PhysicalAddress[b]);
+                wcscat_s(x->mac, _countof(x->mac), hx);
+            }
+        }
         for (u = p->FirstUnicastAddress; u; u = u->Next) {
             wchar_t ip[24];
             Ip4(u->Address.lpSockaddr, ip, _countof(ip));
@@ -345,7 +354,8 @@ static int NetAdapters(NetAdapter *a, int max)
     return n;
 }
 
-/* IPv4 addresses on non-loopback adapters: *leases = without 169.254.x.x; list = "a.b.c.d, ..." */
+/* IPv4 addresses on non-loopback adapters: *leases = without 169.254.x.x, on adapters that are up (a manual address on
+   an unplugged cable does not count as connected); list = "a.b.c.d, ..." */
 static int NetIPv4(int *leases, wchar_t *list, size_t cch)
 {
     NetAdapter a[MAXAD];
@@ -354,7 +364,7 @@ static int NetIPv4(int *leases, wchar_t *list, size_t cch)
     if (list) list[0] = 0;
     for (i = 0; i < n; i++) {
         ips += a[i].nIp;
-        if (leases) *leases += a[i].nLease;
+        if (leases && a[i].up) *leases += a[i].nLease;
         if (list && a[i].ipv4[0]) { if (list[0]) wcscat_s(list, cch, L" "); if (wcslen(list) + wcslen(a[i].ipv4) + 1 < cch) wcscat_s(list, cch, a[i].ipv4); }
     }
     return ips;
@@ -539,6 +549,10 @@ static HANDLE NetLock(void)
     return m;
 }
 static void NetUnlock(HANDLE m) { if (m) { ReleaseMutex(m); CloseHandle(m); } }
+/* for ipcfg.c */
+HANDLE NetOpLock(void) { return NetLock(); }
+void NetOpUnlock(HANDLE m) { NetUnlock(m); }
+DWORD NetRun(const wchar_t *cmdline, DWORD timeoutMs) { return RunWait(cmdline, timeoutMs, NULL); }
 
 static int NetOn(BOOL quiet)
 {
@@ -576,6 +590,7 @@ static int NetOn(BOOL quiet)
         }
         Log(L"net on: NativeWifiP (Native Wifi filter, loaded by NDIS for WLAN adapters) state %lu", SvcCurrent(scm, L"NativeWifiP"));
     }
+    IpCfgApplySaved();      /* manual IP / DNS kept on the boot stick (ipcfg.c) */
     rcWait = Wpeutil(L"WaitForNetwork", c.wait * 1000);
     n = NetAdapters(a, MAXAD);
     deadline = t0 + c.wait * 1000;
@@ -632,8 +647,16 @@ static int NetOff(BOOL quiet, BOOL boot)
     Log(L"net off%s: begin", boot ? L" /boot" : L"");
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
     if (scm && SvcCurrent(scm, L"WlanSvc") == SERVICE_RUNNING) WlanDisconnectAll();
-    NetIPv4(&leases, NULL, 0);
-    if (leases) { wchar_t cmd[MAX_PATH + 32], sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH); _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\\ipconfig.exe\" /release", sys); Log(L"net off: ipconfig /release -> rc=%ld", (long)RunWait(cmd, 20000, NULL)); }
+    {   /* release the DHCP leases (an adapter with a manual address has none: ipconfig /release would fail on it) */
+        NetAdapter a[MAXAD];
+        int n = NetAdapters(a, MAXAD), i;
+        for (i = 0; i < n; i++) if (a[i].dhcpOn && a[i].nLease) {
+            wchar_t cmd[MAX_PATH + 160], sys[MAX_PATH];
+            GetSystemDirectoryW(sys, MAX_PATH);
+            _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\\ipconfig.exe\" /release \"%s\"", sys, a[i].name);
+            Log(L"net off: ipconfig /release \"%s\" -> rc=%ld", a[i].name, (long)RunWait(cmd, 20000, NULL));
+        }
+    }
     /* With a Wi-Fi adapter, WlanSvc needs ~60 s to stop in PE (STOP_PENDING; Wcmsvc refuses 1051 under it), whether the
        adapter is disabled before or after - VM 2026-11-28/29 (8811CU). The startup waits for "net off /boot" before the
        shell, so /boot only sends the stops (short wait), disables the adapters (= no network) and leaves the rest to a
@@ -750,6 +773,16 @@ static int NetToggle(BOOL quiet)
     return NetOn(quiet);
 }
 
+/* Quick settings: -1 = networking not in this build, else NS_OFF / NS_ON / NS_CONNECTED / NS_TURNING_ON / NS_TURNING_OFF */
+int NetQuickState(void)
+{
+    NetCfg c;
+    wchar_t ips[256];
+    NetLoadCfg(&c);
+    if (!NetManual(&c)) return -1;
+    return NetState(ips, _countof(ips));
+}
+
 int NetCommand(int argc, wchar_t **argv)
 {
     BOOL quiet = FALSE, boot = FALSE;
@@ -760,6 +793,7 @@ int NetCommand(int argc, wchar_t **argv)
         else if (!_wcsicmp(argv[i], L"/boot") || !_wcsicmp(argv[i], L"-boot")) { boot = TRUE; quiet = TRUE; }
         else if (!_wcsicmp(argv[i], L"/finish")) { quiet = TRUE; Log(L"net off /finish: background stop of the services left by \"net off /boot\""); }
     }
+    if (!_wcsicmp(verb, L"ip")) return IpCfgCommand(argc, argv);
     if (!_wcsicmp(verb, L"on")) return NetOn(quiet);
     if (!_wcsicmp(verb, L"off")) return NetOff(quiet, boot);
     if (!_wcsicmp(verb, L"toggle")) return NetToggle(quiet);
@@ -773,7 +807,7 @@ int NetCommand(int argc, wchar_t **argv)
         return st;
     }
     Log(L"net: unknown verb '%s'", verb);
-    if (!quiet) Message(L"WinPE-ShellUI.exe net on|off|toggle|status [/quiet]");
+    if (!quiet) Message(L"WinPE-ShellUI.exe net on|off|toggle|status [/quiet]\nWinPE-ShellUI.exe net ip <adapter> show|dhcp|static ...");
     return 2;
 }
 
@@ -1037,14 +1071,17 @@ int NetTray(void)
 
 enum {
     IDC_N_STATUS = 401, IDC_N_TOGGLE, IDC_N_ADAPTERS, IDC_N_WIFIHDR, IDC_N_LIST, IDC_N_PWLABEL, IDC_N_PW, IDC_N_CONNECT,
-    IDC_N_DISCONNECT, IDC_N_REFRESH, IDC_N_CLOSE, IDC_N_WIFIMSG, IDC_N_WIFISTATUS
+    IDC_N_DISCONNECT, IDC_N_REFRESH, IDC_N_CLOSE, IDC_N_WIFIMSG, IDC_N_WIFISTATUS, IDC_N_ADLIST, IDC_N_PROPS
 };
+enum { IDM_N_PROPS = 1, IDM_N_DHCP, IDM_N_COPYIP };
 
 typedef struct { DOT11_SSID ssid; DOT11_BSS_TYPE bss; DOT11_AUTH_ALGORITHM auth; DOT11_CIPHER_ALGORITHM cipher; BOOL secured, connected; ULONG quality; wchar_t name[72]; } WNet;
 typedef struct { DWORD code; DWORD reason; wchar_t ssid[72]; } WEvent;
 
 static struct {
-    HWND hwnd, list;
+    HWND hwnd, list, adList;
+    wchar_t adSig[2400];  /* adapter list as last shown: rebuilt only when it changes */
+    BOOL inProps;         /* the TCP/IPv4 Properties dialog is open */
     HINSTANCE hi;
     HFONT font, fontBold;
     double s;
@@ -1284,6 +1321,36 @@ static void NRefresh(BOOL forceList)
     }
     if (!n) wcscpy_s(t, _countof(t), on ? L"No network adapter found (its driver may be missing in this image)." : L"Adapters appear when the network is ON.");
     NSetText(IDC_N_ADAPTERS, t);
+    {   /* adapter list: Adapter, Status, IPv4 address, Settings, DNS servers */
+        wchar_t sig[2400] = L"";
+        DWORD selIdx = 0;
+        int sel = ListView_GetNextItem(N.adList, -1, LVNI_SELECTED);
+        if (sel >= 0) { LVITEMW li; ZeroMemory(&li, sizeof(li)); li.mask = LVIF_PARAM; li.iItem = sel; if (ListView_GetItem(N.adList, &li)) selIdx = (DWORD)li.lParam; }
+        for (i = 0; i < n; i++) {
+            _snwprintf_s(line, _countof(line), _TRUNCATE, L"%lu|%s|%d|%s|%d|%s\n", a[i].ifIndex, a[i].name, a[i].up, a[i].ipv4, a[i].dhcpOn, a[i].dns);
+            if (wcslen(sig) + wcslen(line) < _countof(sig)) wcscat_s(sig, _countof(sig), line);
+        }
+        if (wcscmp(sig, N.adSig)) {
+            wcscpy_s(N.adSig, _countof(N.adSig), sig);
+            SendMessageW(N.adList, WM_SETREDRAW, FALSE, 0);
+            ListView_DeleteAllItems(N.adList);
+            for (i = 0; i < n; i++) {
+                LVITEMW it;
+                ZeroMemory(&it, sizeof(it));
+                it.mask = LVIF_TEXT | LVIF_PARAM; it.iItem = i; it.pszText = a[i].name; it.lParam = (LPARAM)a[i].ifIndex;
+                ListView_InsertItem(N.adList, &it);
+                ListView_SetItemText(N.adList, i, 1, a[i].up ? L"Connected" : L"Not connected");
+                ListView_SetItemText(N.adList, i, 2, a[i].ipv4[0] ? a[i].ipv4 : L"-");
+                ListView_SetItemText(N.adList, i, 3, a[i].dhcpOn ? L"Automatic (DHCP)" : L"Manual");
+                ListView_SetItemText(N.adList, i, 4, a[i].dns[0] ? a[i].dns : L"-");
+                if (a[i].ifIndex == selIdx || (!selIdx && i == 0)) ListView_SetItemState(N.adList, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            }
+            SendMessageW(N.adList, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(N.adList, NULL, TRUE);
+        }
+        EnableWindow(N.adList, n > 0);
+        EnableWindow(NCtl(IDC_N_PROPS), on && !busy && n > 0 && !N.inProps);
+    }
     /* Wi-Fi */
     if (!on) {
         if (N.wh) WifiClose();
@@ -1315,8 +1382,18 @@ static void NLayout(void)
     MoveWindow(NCtl(IDC_N_STATUS), m, y + NS(5), W_ - 3 * m - bw, lh + NS(4), TRUE);
     MoveWindow(NCtl(IDC_N_TOGGLE), W_ - m - bw, y, bw, bh, TRUE);
     y += bh + NS(10);
-    MoveWindow(NCtl(IDC_N_ADAPTERS), m, y, W_ - 2 * m, NS(64), TRUE);
-    y += NS(70);
+    MoveWindow(NCtl(IDC_N_ADAPTERS), m, y, W_ - 2 * m, NS(64), TRUE);    /* hidden: read by the VM tests */
+    {
+        int lw = W_ - 2 * m - NS(110), rest = lw - NS(100 + 90 + 120) - GetSystemMetrics(SM_CXVSCROLL) - NS(6);
+        MoveWindow(N.adList, m, y, lw, NS(96), TRUE);
+        MoveWindow(NCtl(IDC_N_PROPS), W_ - m - NS(100), y, NS(100), bh, TRUE);
+        ListView_SetColumnWidth(N.adList, 0, NS(100));
+        ListView_SetColumnWidth(N.adList, 1, NS(90));
+        ListView_SetColumnWidth(N.adList, 2, max(NS(80), rest / 2));
+        ListView_SetColumnWidth(N.adList, 3, NS(120));
+        ListView_SetColumnWidth(N.adList, 4, max(NS(70), rest - rest / 2));
+    }
+    y += NS(104);
     MoveWindow(NCtl(IDC_N_WIFIHDR), m, y, W_ - 2 * m, lh, TRUE);
     y += lh + NS(2);
     MoveWindow(NCtl(IDC_N_WIFIMSG), m, y, W_ - 2 * m, NS(36), TRUE);
@@ -1339,6 +1416,45 @@ static void NLayout(void)
     MoveWindow(NCtl(IDC_N_WIFISTATUS), m, y, W_ - 2 * m, NS(36), TRUE);
     MoveWindow(NCtl(IDC_N_REFRESH), m, H - m - bh, NS(100), bh, TRUE);
     MoveWindow(NCtl(IDC_N_CLOSE), W_ - m - NS(100), H - m - bh, NS(100), bh, TRUE);
+}
+
+/* commands on the selected adapter of the list */
+static void NAdapterCmd(int cmd)
+{
+    int sel = ListView_GetNextItem(N.adList, -1, LVNI_SELECTED);
+    LVITEMW li;
+    DWORD idx;
+    if (sel < 0) { if (ListView_GetItemCount(N.adList) == 1) sel = 0; else return; }
+    ZeroMemory(&li, sizeof(li)); li.mask = LVIF_PARAM; li.iItem = sel;
+    if (!ListView_GetItem(N.adList, &li)) return;
+    idx = (DWORD)li.lParam;
+    if (cmd == IDM_N_COPYIP) {
+        wchar_t ip[160] = L"";
+        ListView_GetItemText(N.adList, sel, 2, ip, _countof(ip));
+        if (ip[0] && wcscmp(ip, L"-") && OpenClipboard(N.hwnd)) {
+            size_t cb = (wcslen(ip) + 1) * sizeof(wchar_t);
+            HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, cb);
+            EmptyClipboard();
+            if (g) { memcpy(GlobalLock(g), ip, cb); GlobalUnlock(g); if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g); }
+            CloseClipboard();
+        }
+        return;
+    }
+    if (!IsWindowEnabled(NCtl(IDC_N_PROPS))) return;
+    if (cmd == IDM_N_DHCP) {
+        wchar_t args[64];
+        HANDLE p;
+        _snwprintf_s(args, _countof(args), _TRUNCATE, L"net ip %lu dhcp /quiet", idx);
+        p = SpawnSelf(args);
+        if (p) CloseHandle(p);
+        return;
+    }
+    N.inProps = TRUE;
+    EnableWindow(NCtl(IDC_N_PROPS), FALSE);
+    IpCfgDialog(N.hwnd, idx);
+    N.inProps = FALSE;
+    N.adSig[0] = 0;
+    NRefresh(FALSE);
 }
 
 static LRESULT CALLBACK NetProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -1364,9 +1480,36 @@ static LRESULT CALLBACK NetProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (N.wh && N.haveIf) { DWORD rc = W.Scan(N.wh, &N.ifGuid, NULL, NULL, NULL); N.lastScan = GetTickCount(); Log(L"network: WlanScan (Refresh) rc=%lu", rc); }
             NRefresh(TRUE);
             break;
-        case IDC_N_CLOSE: case IDCANCEL: DestroyWindow(h); break;
+        case IDC_N_PROPS: NAdapterCmd(IDM_N_PROPS); break;
+        case IDC_N_CLOSE: case IDCANCEL: if (!N.inProps) DestroyWindow(h); break;
         }
         return 0;
+    case WM_NOTIFY: {
+        NMHDR *nh = (NMHDR *)lp;
+        if (nh->idFrom == IDC_N_ADLIST && nh->code == NM_DBLCLK) NAdapterCmd(IDM_N_PROPS);
+        else if (nh->idFrom == IDC_N_ADLIST && nh->code == LVN_KEYDOWN && ((NMLVKEYDOWN *)lp)->wVKey == VK_RETURN) NAdapterCmd(IDM_N_PROPS);
+        return 0;
+    }
+    case WM_CONTEXTMENU:
+        if ((HWND)wp == N.adList) {
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            HMENU pm;
+            int cmd, sel = ListView_GetNextItem(N.adList, -1, LVNI_SELECTED);
+            BOOL can = IsWindowEnabled(NCtl(IDC_N_PROPS));
+            if (sel < 0) return 0;
+            if (pt.x == -1 && pt.y == -1) { RECT r; ListView_GetItemRect(N.adList, sel, &r, LVIR_LABEL); pt.x = r.left; pt.y = r.bottom; ClientToScreen(N.adList, &pt); }
+            pm = CreatePopupMenu();
+            AppendMenuW(pm, MF_STRING | (can ? 0 : MF_GRAYED), IDM_N_PROPS, L"&Properties (IP address, DNS)...");
+            AppendMenuW(pm, MF_STRING | (can ? 0 : MF_GRAYED), IDM_N_DHCP, L"Use &automatic settings (DHCP)");
+            AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(pm, MF_STRING, IDM_N_COPYIP, L"&Copy IP address");
+            SetMenuDefaultItem(pm, IDM_N_PROPS, FALSE);
+            cmd = TrackPopupMenu(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
+            DestroyMenu(pm);
+            if (cmd) NAdapterCmd(cmd);
+            return 0;
+        }
+        break;
     case WM_TIMER:
         NRefresh(FALSE);
         return 0;
@@ -1376,7 +1519,7 @@ static LRESULT CALLBACK NetProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!e) return 0;
         if (e->code == wlan_notification_acm_scan_complete || e->code == wlan_notification_acm_scan_fail || e->code == wlan_notification_acm_network_available) WifiList();
         else if (e->code == wlan_notification_acm_connection_complete || e->code == wlan_notification_acm_connection_attempt_fail) {
-            if (e->reason == WLAN_REASON_CODE_SUCCESS) _snwprintf_s(st, _countof(st), _TRUNCATE, L"Connected to '%s'. The IP address comes from DHCP.", e->ssid);
+            if (e->reason == WLAN_REASON_CODE_SUCCESS) _snwprintf_s(st, _countof(st), _TRUNCATE, L"Connected to '%s'.", e->ssid);
             else {
                 if (W.Reason) W.Reason(e->reason, _countof(why), why, NULL);
                 _snwprintf_s(st, _countof(st), _TRUNCATE, L"Could not connect to '%s': %s (reason %lu)", e->ssid, why[0] ? why : L"unknown", e->reason);
@@ -1411,7 +1554,7 @@ static LRESULT CALLBACK NetProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_CLOSE:
-        DestroyWindow(h);
+        if (!N.inProps) DestroyWindow(h);
         return 0;
     case WM_DESTROY:
         KillTimer(h, 1);
@@ -1439,6 +1582,7 @@ int NetWindow(const wchar_t *uri)
         { L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_N_STATUS },
         { L"BUTTON", L"Turn network ON", BS_PUSHBUTTON | WS_TABSTOP, IDC_N_TOGGLE },
         { L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_N_ADAPTERS },
+        { L"BUTTON", L"&Properties...", BS_PUSHBUTTON | WS_TABSTOP, IDC_N_PROPS },
         { L"STATIC", L"Wi-Fi", SS_LEFT, IDC_N_WIFIHDR },
         { L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_N_WIFIMSG },
         { L"STATIC", L"Password:", SS_LEFT, IDC_N_PWLABEL },
@@ -1467,7 +1611,7 @@ int NetWindow(const wchar_t *uri)
     }
     ZeroMemory(&N, sizeof(N));
     N.hi = GetModuleHandleW(NULL);
-    icc.dwSize = sizeof(icc); icc.dwICC = ICC_LISTVIEW_CLASSES;
+    icc.dwSize = sizeof(icc); icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_INTERNET_CLASSES;
     if (!InitCommonControlsEx(&icc)) Log(L"network: InitCommonControlsEx failed err=%lu", GetLastError());
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc); wc.lpfnWndProc = NetProc; wc.hInstance = N.hi; wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
@@ -1476,10 +1620,10 @@ int NetWindow(const wchar_t *uri)
     if (!RegisterClassExW(&wc)) { Log(L"network: RegisterClass failed err=%lu", GetLastError()); return 1; }
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
-    N.hwnd = CreateWindowExW(WS_EX_APPWINDOW, NETW_CLASS, L"Network", WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, mi.rcWork.left + 60, mi.rcWork.top + 60, 600, 640, NULL, NULL, N.hi, NULL);
+    N.hwnd = CreateWindowExW(WS_EX_APPWINDOW, NETW_CLASS, L"Network", WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, mi.rcWork.left + 60, mi.rcWork.top + 60, 640, 680, NULL, NULL, N.hi, NULL);
     if (!N.hwnd) { Log(L"network: CreateWindow failed err=%lu", GetLastError()); return 1; }
     N.s = WindowDpi(N.hwnd) / 96.0;
-    SetWindowPos(N.hwnd, NULL, 0, 0, NS(600), NS(640), SWP_NOMOVE | SWP_NOZORDER);
+    SetWindowPos(N.hwnd, NULL, 0, 0, NS(640), NS(680), SWP_NOMOVE | SWP_NOZORDER);
     N.font = CreateFontW(-NS(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     N.fontBold = CreateFontW(-NS(15), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     for (i = 0; i < _countof(ctl); i++)
@@ -1487,6 +1631,18 @@ int NetWindow(const wchar_t *uri)
     N.list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                              0, 0, 10, 10, N.hwnd, (HMENU)(INT_PTR)IDC_N_LIST, N.hi, NULL);
     if (!N.list) Log(L"network: ListView not created err=%lu", GetLastError());
+    ShowWindow(NCtl(IDC_N_ADAPTERS), SW_HIDE);
+    N.adList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                               0, 0, 10, 10, N.hwnd, (HMENU)(INT_PTR)IDC_N_ADLIST, N.hi, NULL);
+    ListView_SetExtendedListViewStyle(N.adList, LVS_EX_FULLROWSELECT);
+    ZeroMemory(&col, sizeof(col));
+    col.mask = LVCF_TEXT | LVCF_WIDTH; col.cx = 100;
+    col.pszText = L"Adapter"; ListView_InsertColumn(N.adList, 0, &col);
+    col.pszText = L"Status"; ListView_InsertColumn(N.adList, 1, &col);
+    col.pszText = L"IPv4 address"; ListView_InsertColumn(N.adList, 2, &col);
+    col.pszText = L"Settings"; ListView_InsertColumn(N.adList, 3, &col);
+    col.pszText = L"DNS servers"; ListView_InsertColumn(N.adList, 4, &col);
+    SetWindowPos(N.adList, NCtl(IDC_N_TOGGLE), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   /* tab order */
     ListView_SetExtendedListViewStyle(N.list, LVS_EX_FULLROWSELECT);
     ZeroMemory(&col, sizeof(col));
     col.mask = LVCF_TEXT | LVCF_WIDTH;

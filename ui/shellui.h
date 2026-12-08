@@ -46,6 +46,42 @@ int DisplayWindow(const wchar_t *uri, int argc, wchar_t **argv);
 int NetCommand(int argc, wchar_t **argv);
 int NetTray(void);
 int NetWindow(const wchar_t *uri);
+/* ipcfg.c: TCP/IPv4 properties of an adapter (manual IP / DNS), "net ip", settings kept on the boot stick */
+BOOL IpCfgDialog(HWND owner, DWORD ifIndex);
+int IpCfgCommand(int argc, wchar_t **argv);
+void IpCfgApplySaved(void);
+
+/* uikit.c: flyout drawing, running commands, dark mode of our windows */
+enum { UIC_BG, UIC_TEXT, UIC_FIELD, UIC_DIM, UIC_ACCENT };
+void UiFillRound(HDC dc, const RECT *r, int radius, COLORREF c);
+HFONT UiFont(double s, int px, int weight);
+BOOL UiRunSelf(const wchar_t *args);
+BOOL UiRun(const wchar_t *file, const wchar_t *params);
+BOOL UiDark(void);
+COLORREF UiColor(int which);
+HBRUSH UiBgBrush(void);
+BOOL UiCtlColor(UINT msg, WPARAM wp, LPARAM lp, LRESULT *res);
+void UiDarkWindow(HWND h);
+void UiDarkButton(HWND b);
+
+/* qs.c: Quick settings flyout (Win+A); clip.c: background agent (Win+A, Win+V, clipboard history, settings kept on the
+   boot stick), clipboard history window; tpad.c: touchpad settings; datetime.c: date, time, time zone, SNTP sync */
+int QuickSettings(void);
+int AgentMain(int argc, wchar_t **argv);
+int ClipboardCommand(int argc, wchar_t **argv);
+int TouchpadWindow(int argc, wchar_t **argv);
+int DateTimeWindow(int argc, wchar_t **argv);
+int NetQuickState(void);
+int TouchpadApplySaved(void);
+int DateTimeApplySaved(void);
+
+/* audio.c: playback devices (sound output choice) and the volume of the default one; COM initialised by the caller */
+typedef struct { wchar_t id[256]; wchar_t name[128]; } AudDevice;
+int  Aud_ListOutputs(AudDevice *d, int max, int *def);
+BOOL Aud_SetDefault(const wchar_t *id);
+int  Aud_GetVolume(BOOL *muted);
+void Aud_SetVolume(int pct);
+void Aud_SetMute(BOOL mute);
 
 /* vol.c: volume tray icon ("tray-vol") */
 int VolTray(void);
