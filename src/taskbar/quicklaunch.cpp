@@ -31,6 +31,7 @@
 #include "../resource.h"
 
 #include "quicklaunch.h"
+#include "taskbar.h"     // SimpleDropTarget
 #include "win11style.h"
 
 
@@ -66,6 +67,86 @@ QuickLaunchBar::QuickLaunchBar(HWND hwnd)
 
     // delay refresh to some time later
     PostMessage(hwnd, PM_REFRESH, 0, 0);
+
+    // files dropped on the quick launch buttons are pinned there (Explorer: drop on the taskbar = pin)
+    SimpleDropTarget::Register(hwnd, this, DragOverCb, DragLeaveCb, DropCb);
+}
+
+static FORMATETC s_fmtHdrop = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+
+DWORD QuickLaunchBar::DragOverCb(void *, IDataObject *data, DWORD, POINTL, bool)
+{
+    return data && data->QueryGetData(&s_fmtHdrop) == S_OK ? DROPEFFECT_LINK : DROPEFFECT_NONE;
+}
+
+void QuickLaunchBar::DragLeaveCb(void *)
+{
+}
+
+// a shortcut to the file in the quick launch folder (a dropped shortcut is copied); false when it was already there
+static bool PinToQuickLaunch(LPCTSTR folder, LPCTSTR path)
+{
+    SHFILEINFO sfi;
+    TCHAR name[MAX_PATH], lnk[MAX_PATH * 2];
+    if (!SHGetFileInfo(path, 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME) || !sfi.szDisplayName[0])
+        lstrcpyn(sfi.szDisplayName, PathFindFileName(path), MAX_PATH);
+    lstrcpyn(name, sfi.szDisplayName, MAX_PATH);
+    for (TCHAR *c = name; *c; ++c)
+        if (_tcschr(TEXT("\\/:*?\"<>|"), *c)) *c = '_';
+    _sntprintf_s(lnk, _countof(lnk), _TRUNCATE, TEXT("%s\\%s.lnk"), folder, name);
+    if (GetFileAttributes(lnk) != INVALID_FILE_ATTRIBUTES)
+        return false;
+    if (!lstrcmpi(PathFindExtension(path), TEXT(".lnk")))
+        return CopyFile(path, lnk, TRUE) != FALSE;
+    IShellLink *sl = NULL;
+    bool ok = false;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLink, (void **)&sl))) {
+        sl->SetPath(path);
+        DWORD attr = GetFileAttributes(path);
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            TCHAR dir[MAX_PATH];
+            lstrcpyn(dir, path, MAX_PATH);
+            PathRemoveFileSpec(dir);
+            sl->SetWorkingDirectory(dir);
+        }
+        IPersistFile *pf = NULL;
+        if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void **)&pf))) {
+            ok = SUCCEEDED(pf->Save(lnk, TRUE));
+            pf->Release();
+        }
+        sl->Release();
+    }
+    return ok;
+}
+
+DWORD QuickLaunchBar::DropCb(void *ctx, IDataObject *data, DWORD, POINTL)
+{
+    QuickLaunchBar *self = (QuickLaunchBar *)ctx;
+    STGMEDIUM m;
+    if (!data || FAILED(data->GetData(&s_fmtHdrop, &m)))
+        return DROPEFFECT_NONE;
+    TCHAR folder[MAX_PATH];
+    SpecialFolderFSPath app_data(CSIDL_APPDATA, self->_hwnd);
+    _sntprintf_s(folder, _countof(folder), _TRUNCATE, TEXT("%s\\")QUICKLAUNCH_FOLDER, (LPCTSTR)app_data);
+    RecursiveCreateDirectory(folder);
+    HDROP hd = (HDROP)GlobalLock(m.hGlobal);
+    int pinned = 0;
+    if (hd) {
+        UINT n = DragQueryFile(hd, 0xFFFFFFFF, NULL, 0);
+        for (UINT i = 0; i < n && i < 32; i++) {
+            TCHAR path[MAX_PATH];
+            if (DragQueryFile(hd, i, path, MAX_PATH)) {
+                bool ok = PinToQuickLaunch(folder, path);
+                LOG(FmtString(TEXT("quick launch: pin %s -> %s"), path, ok ? TEXT("added") : TEXT("already there or failed")));
+                if (ok) pinned++;
+            }
+        }
+        GlobalUnlock(m.hGlobal);
+    }
+    ReleaseStgMedium(&m);
+    if (pinned)
+        PostMessage(self->_hwnd, PM_RELOAD_BUTTONS, 0, 0);
+    return DROPEFFECT_LINK;
 }
 
 QuickLaunchBar::~QuickLaunchBar()

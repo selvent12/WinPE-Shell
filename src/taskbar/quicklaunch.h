@@ -77,6 +77,10 @@ protected:
     int             _size;
     FILETIME        _dir_time;  ///< signature of the Quick Launch folder content at the last scan (names, sizes, times)
 
+    static DWORD DragOverCb(void *ctx, IDataObject *data, DWORD keys, POINTL pt, bool enter);
+    static void DragLeaveCb(void *ctx);
+    static DWORD DropCb(void *ctx, IDataObject *data, DWORD keys, POINTL pt);
+
     void    AddShortcuts();
     void    ReloadShortcuts();
     void    AddButton(int id, HBITMAP hbmp, LPCTSTR name, Entry *entry, int flags = TBSTATE_ENABLED);
