@@ -1459,6 +1459,7 @@ static void NAdapterCmd(int cmd)
 
 static LRESULT CALLBACK NetProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+{ LRESULT ctlc_; if (UiCtlColor(m, wp, lp, &ctlc_)) return ctlc_; }
     switch (m) {
     case WM_COMMAND:
         switch (LOWORD(wp)) {
@@ -1658,6 +1659,7 @@ int NetWindow(const wchar_t *uri)
     GetWindowRect(N.hwnd, &rc);
     SetWindowPos(N.hwnd, NULL, mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - (rc.right - rc.left)) / 2,
                  mi.rcWork.top + max(0, ((mi.rcWork.bottom - mi.rcWork.top) - (rc.bottom - rc.top)) / 2), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    UiDarkWindow(N.hwnd);
     ShowWindow(N.hwnd, SW_SHOW);
     ForceForeground(N.hwnd);
     SetTimer(N.hwnd, 1, 2000, NULL);

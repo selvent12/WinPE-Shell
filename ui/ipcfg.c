@@ -656,6 +656,7 @@ static int ModalRun(Modal *m, HWND owner, HWND first)
     MSG msg;
     EnumChildWindows(m->hwnd, SetFontCb, (LPARAM)m->font);
     if (owner) EnableWindow(owner, FALSE);
+    UiDarkWindow(m->hwnd);
     ShowWindow(m->hwnd, SW_SHOW);
     ForceForeground(m->hwnd);
     if (first) SetFocus(first);
@@ -689,6 +690,7 @@ typedef struct { Modal m; int kind; DWORD a, b, metric; BOOL autoMetric; } InDlg
 
 static LRESULT CALLBACK InProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+{ LRESULT ctlc_; if (UiCtlColor(msg, wp, lp, &ctlc_)) return ctlc_; }
     InDlg *d = (InDlg *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (msg == WM_NCCREATE) { SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)lp)->lpCreateParams); return DefWindowProcW(h, msg, wp, lp); }
     if (!d) return DefWindowProcW(h, msg, wp, lp);
@@ -806,6 +808,7 @@ static void Remove(DWORD *arr, DWORD *arr2, int *n, int i)
 
 static LRESULT CALLBACK AdvProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+{ LRESULT ctlc_; if (UiCtlColor(msg, wp, lp, &ctlc_)) return ctlc_; }
     AdvDlg *d = (AdvDlg *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (msg == WM_NCCREATE) { SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)lp)->lpCreateParams); return DefWindowProcW(h, msg, wp, lp); }
     if (!d) return DefWindowProcW(h, msg, wp, lp);
@@ -993,6 +996,7 @@ static DWORD WINAPI PropWorker(LPVOID p)
 
 static LRESULT CALLBACK PropProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+{ LRESULT ctlc_; if (UiCtlColor(msg, wp, lp, &ctlc_)) return ctlc_; }
     PropDlg *d = (PropDlg *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (msg == WM_NCCREATE) { SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)lp)->lpCreateParams); return DefWindowProcW(h, msg, wp, lp); }
     if (!d) return DefWindowProcW(h, msg, wp, lp);

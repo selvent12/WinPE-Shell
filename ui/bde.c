@@ -397,6 +397,7 @@ static void Layout(void)
 
 static LRESULT CALLBACK BdeProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+{ LRESULT ctlc_; if (UiCtlColor(m, wp, lp, &ctlc_)) return ctlc_; }
     switch (m) {
     case WM_COMMAND:
         switch (LOWORD(wp)) {
@@ -517,6 +518,7 @@ int BitLockerCommand(int argc, wchar_t **argv)
     }
     /* twice: started as a hidden start-up step (WinPE-ShellStart: STARTF_USESHOWWINDOW + SW_HIDE), the FIRST
        ShowWindow of the process takes SW_HIDE from STARTUPINFO instead (VM 2026-11-28: window created, visible=0) */
+    UiDarkWindow(h);
     ShowWindow(h, SW_SHOWNORMAL);
     ShowWindow(h, SW_SHOWNORMAL);
     ForceForeground(h);

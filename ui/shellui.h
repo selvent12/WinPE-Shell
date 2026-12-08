@@ -63,6 +63,10 @@ HBRUSH UiBgBrush(void);
 BOOL UiCtlColor(UINT msg, WPARAM wp, LPARAM lp, LRESULT *res);
 void UiDarkWindow(HWND h);
 void UiDarkButton(HWND b);
+BOOL UiStickFile(const wchar_t *name, wchar_t *path, size_t cch);
+int PersonalizeWindow(int argc, wchar_t **argv);
+int PersonalizeApplySaved(void);
+int OpenWithWindow(int argc, wchar_t **argv);
 
 /* qs.c: Quick settings flyout (Win+A); clip.c: background agent (Win+A, Win+V, clipboard history, settings kept on the
    boot stick), clipboard history window; tpad.c: touchpad settings; datetime.c: date, time, time zone, SNTP sync */

@@ -417,7 +417,8 @@ static void TrayMenu(void)
     HMENU mn = CreatePopupMenu();
     POINT pt;
     wchar_t head[200];
-    int cmd;
+    int cmd, nOut = 0;
+    AudDevice outs[16];
     if (!mn) return;
     ReadState();
     if (V.level < 0) wcscpy_s(head, _countof(head), L"No audio output device");
@@ -425,6 +426,15 @@ static void TrayMenu(void)
     AppendMenuW(mn, MF_STRING | MF_GRAYED, 1, head);
     AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mn, MF_STRING | (V.muted ? MF_CHECKED : 0) | (V.level < 0 ? MF_GRAYED : 0), 20, L"Mute");
+    {   /* sound output: the playback devices, the default one checked (Windows: volume flyout > output choice) */
+        int def = -1, i;
+        nOut = Aud_ListOutputs(outs, _countof(outs), &def);
+        if (nOut > 1) {
+            HMENU sub = CreatePopupMenu();
+            for (i = 0; i < nOut; i++) AppendMenuW(sub, MF_STRING | (i == def ? MF_CHECKED : 0), 100 + i, outs[i].name);
+            AppendMenuW(mn, MF_POPUP, (UINT_PTR)sub, L"Output device");
+        }
+    }
     AppendMenuW(mn, MF_STRING, 24, L"Volume mixer");
     AppendMenuW(mn, MF_STRING, 25, L"Sound settings");
     GetCursorPos(&pt);
@@ -432,7 +442,8 @@ static void TrayMenu(void)
     cmd = (int)TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, V.hwnd, NULL);
     PostMessageW(V.hwnd, WM_NULL, 0, 0);
     DestroyMenu(mn);
-    if (cmd == 20) { ToggleMute(); TrayUpdate(TRUE); }
+    if (cmd >= 100 && cmd < 100 + nOut) { Aud_SetDefault(outs[cmd - 100].id); Acquire(); TrayUpdate(TRUE); }
+    else if (cmd == 20) { ToggleMute(); TrayUpdate(TRUE); }
     else if (cmd == 24) OpenMixer();
     else if (cmd == 25) OpenSoundSettings();
 }

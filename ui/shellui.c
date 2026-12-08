@@ -214,7 +214,12 @@ static const wchar_t *UriFeature(const wchar_t *uri)
 
 static int HandleUri(const wchar_t *uri)
 {
-    const wchar_t *f = UriFeature(uri);
+    const wchar_t *f;
+    if (!_wcsnicmp(uri, L"ms-settings:dateandtime", 23)) return DateTimeWindow(0, NULL);
+    if (!_wcsnicmp(uri, L"ms-settings:devices-touchpad", 28) || !_wcsnicmp(uri, L"ms-settings:mousetouchpad", 25)) return TouchpadWindow(0, NULL);
+    if (!_wcsnicmp(uri, L"ms-settings:clipboard", 21)) return ClipboardCommand(0, NULL);
+    if (!_wcsnicmp(uri, L"ms-settings:personalization", 27) || !_wcsnicmp(uri, L"ms-settings:colors", 18)) return PersonalizeWindow(0, NULL);
+    f = UriFeature(uri);
     Log(L"uri '%s' -> %s", uri, f ? f : L"(not available)");
     if (f) return OpenFeature(f, uri);
     Message(L"'%s' is not available in this image.", uri);
@@ -640,7 +645,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     SetDpiAware();
     g_argc = argc; g_argv = argv;
     if (!argv || argc < 2) {
-        Message(L"WinPE-ShellUI.exe shutdown|restart [/dryrun]\nWinPE-ShellUI.exe uri <uri>\nWinPE-ShellUI.exe open display [/select N] | network | sysinfo\nWinPE-ShellUI.exe net on|off|toggle|status [/quiet]\nWinPE-ShellUI.exe tray-net\nWinPE-ShellUI.exe tray-vol\nWinPE-ShellUI.exe tray-bat\nWinPE-ShellUI.exe scale <percent> [/norestart]\nWinPE-ShellUI.exe calendar\nWinPE-ShellUI.exe snip [/now]\nWinPE-ShellUI.exe dim <20..100>\nWinPE-ShellUI.exe bitlocker [X:] [/check]");
+        Message(L"WinPE-ShellUI.exe shutdown|restart [/dryrun]\nWinPE-ShellUI.exe uri <uri>\nWinPE-ShellUI.exe open display [/select N] | network | sysinfo\nWinPE-ShellUI.exe net on|off|toggle|status [/quiet]\nWinPE-ShellUI.exe tray-net\nWinPE-ShellUI.exe tray-vol\nWinPE-ShellUI.exe tray-bat\nWinPE-ShellUI.exe scale <percent> [/norestart]\nWinPE-ShellUI.exe calendar\nWinPE-ShellUI.exe snip [/now]\nWinPE-ShellUI.exe dim <20..100>\nWinPE-ShellUI.exe bitlocker [X:] [/check]\nWinPE-ShellUI.exe agent\nWinPE-ShellUI.exe quick | clipboard | touchpad | personalize\nWinPE-ShellUI.exe datetime [sync [server]]\nWinPE-ShellUI.exe openwith <file>");
         if (argv) LocalFree(argv);
         return 2;
     }
@@ -660,6 +665,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     else if (!_wcsicmp(cmd, L"snip")) rc = SnipCommand(argc, argv);
     else if (!_wcsicmp(cmd, L"dim")) rc = DimCommand(argc, argv);
     else if (!_wcsicmp(cmd, L"bitlocker")) rc = BitLockerCommand(argc, argv);
+    else if (!_wcsicmp(cmd, L"quick")) rc = QuickSettings();
+    else if (!_wcsicmp(cmd, L"agent")) rc = AgentMain(argc, argv);
+    else if (!_wcsicmp(cmd, L"clipboard")) rc = ClipboardCommand(argc, argv);
+    else if (!_wcsicmp(cmd, L"touchpad")) rc = TouchpadWindow(argc, argv);
+    else if (!_wcsicmp(cmd, L"datetime")) rc = DateTimeWindow(argc, argv);
+    else if (!_wcsicmp(cmd, L"personalize")) rc = PersonalizeWindow(argc, argv);
+    else if (!_wcsicmp(cmd, L"openwith")) rc = OpenWithWindow(argc, argv);
     else if (!_wcsnicmp(cmd, L"ms-settings:", 12) || !_wcsnicmp(cmd, L"ms-availablenetworks:", 21)) rc = HandleUri(cmd);
     else { Log(L"unknown command '%s'", cmd); Message(L"WinPE-ShellUI: unknown command '%s'.", cmd); rc = 2; }
     LocalFree(argv);

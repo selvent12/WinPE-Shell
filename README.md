@@ -41,12 +41,20 @@ Screenshots: WinPE 26H2 in a VM at 150 % scale (`"style": "win11"`, the right co
   Icon positions are kept across a refresh (F5) and a shell restart, one layout for each display scale and screen
   size (in the registry, so in RAM in WinPE). Icon spacing follows the real icon size and label font.
 - Taskbar with Start button, quick launch, task buttons, notification area and clock.
+- Task buttons as in Windows 11: the windows of one program are **grouped** on one button (`JS_TASKBAR.group_buttons`,
+  default on; a second pill marks a group), **previews** of the windows above the button on hover (thumbnails, a list
+  when they do not fit; click = switch, "x" or middle click = close; `JS_TASKBAR.previews`), **middle click** on a button
+  starts a new instance of the program. Files dragged over a task button bring its window to the front; files dropped
+  on the quick launch bar are **pinned** there.
+- Wallpaper on **every monitor** (the other monitors get the picture drawn for their size), reloaded when it is changed
+  (`SPI_SETDESKWALLPAPER`, fit from `HKCU\Control Panel\Desktop`). The desktop **View** settings (icon size, auto
+  arrange, align to grid, show icons) are kept across a shell restart. No Win+L (no session to lock in WinPE).
 - **Windows 11 look** (`JS_TASKBAR.style = "win11"`): icon-only task buttons with rounded hover / active backgrounds
   and a running indicator, Windows logo Start button, Segoe UI clock, icons left (default) or centered.
 - Start menu: classic cascading menu, or a two-column menu (`win7` / `win11` look) with pinned programs, All Programs
   tree, search (Enter without a match runs the text), configurable right column, Shut down + Restart menu, and
   programs found **at run time** in folders on the boot stick (`extra_folders`).
-- Desktop context menu (each entry configurable / hideable): Display settings, System properties, Open command window
+- Desktop context menu (each entry configurable / hideable): Display settings, Personalize, System properties, Open command window
   here, Restart shell, Restart..., Shut down... Alt+F4 on the desktop opens the shutdown dialog.
 - Folder windows can be handed to a third-party file manager (for example Explorer++).
 - System DPI aware; "Restart shell" exits with code `0x7F04` so a launcher's watchdog can tell it from a crash.
@@ -72,6 +80,14 @@ Screenshots: WinPE 26H2 in a VM at 150 % scale (`"style": "win11"`, the right co
 | `WinPE-ShellUI snip [/now]` | Snipping tool: New (rectangular / full-screen snip), Save As (PNG, JPEG, BMP), Copy; the snip goes to the clipboard. `/now` = snip at once (Print Screen) |
 | `WinPE-ShellUI dim <20..100>` | Dims the screen when its brightness cannot be set (no WMI panel / DDC/CI): gamma ramp of the display driver (no extra memory), else a click-through dimming layer (without DWM it costs 4 bytes of RAM per pixel while the screen is dimmed: about 8 MB for 1920x1080, 33 MB for 3840x2160). `100` ends it. The Display window's brightness row uses it for such monitors |
 | `WinPE-ShellUI tray-bat` | Battery icon in the tray (charge, charging / plugged in / time left; menu "On battery, turn off screen after"); on battery the screen turns off after 15 min and the disks after 30 min; the Windows battery icon is hidden while it runs; ends at once on a PC without a battery |
+| `WinPE-ShellUI agent` | Start-up step, runs in the background: hot keys **Win+A** (Quick settings) and **Win+V** (clipboard history); keeps the clipboard history (text and pictures, last 25, in memory only); applies the settings kept on the boot stick (time zone, touchpad, personalization); the X: RAM drive deletes without the Recycle Bin |
+| `WinPE-ShellUI quick` | **Quick settings** flyout (Win+A): Network on/off, Display, Touchpad, On-screen keyboard, Date & time, Clipboard tiles; brightness and volume sliders, output device, battery |
+| `WinPE-ShellUI clipboard` | **Clipboard history** (Win+V): newest first; click or Enter pastes into the window that had the focus, Delete / "x" removes, "Clear all" |
+| `WinPE-ShellUI touchpad` | **Mouse & touchpad**: cursor speed, sensitivity, taps, two-finger scroll, scrolling direction, pinch zoom, active with a mouse; mouse pointer speed and primary button |
+| `WinPE-ShellUI datetime [sync [server]]` | **Date & time**: time zone, daylight saving, set by hand, **Sync now** (SNTP, default `time.windows.com`); also from the calendar ("Date and time settings"). `datetime sync` without a window (rc 0 = synchronized) |
+| `WinPE-ShellUI personalize` | **Personalize**: background picture and fit (fill, tile, center), app mode light / dark |
+| `WinPE-ShellUI openwith <file>` | **Open with** (the Windows 11 dialog does not run in WinPE): the programs registered for the extension, then those of the Start menu and desktop, Browse...; "Always use this app" makes it the default for the extension (HKCU, this boot). The image registers it as the file verb "Open with..." and for files without a program |
+| `WinPE-ShellUI net ip <adapter> show\|dhcp\|static ...` | Manual IP / DNS from the command line (see Network) |
 | `WinPE-ShellUI bitlocker [X:] [/check]` | Unlocks BitLocker drives: locked drives, password, 48-digit recovery key or a key file (.BEK, "Key file..."); shows which of these unlock the selected drive and the recovery key ID (the one listed in the Microsoft account / company portal; drives encrypted by Windows itself have TPM + recovery key, and the TPM does not unlock in WinPE). BitLocker WMI through PowerShell; the secret goes on standard input, never on a command line or into a log. `/check` = only if a drive is locked (start-up step) |
 
 **Display window**: monitors drawn by their real position; Extend / Duplicate / only display N; per display
@@ -89,6 +105,24 @@ starts the services in order, `wpeutil InitializeNetwork`, waits for a DHCP leas
 disconnects, stops the services and disables the adapters, then verifies that no address and no service is left.
 Tray icon (off / turning on / connected), network window with adapters, IP, DNS and a Wi-Fi list (WPA2/WPA3-Personal
 through a temporary profile that is never stored). A state left behind by a killed process is reset.
+
+**Manual IP / DNS**, as the Windows "Internet Protocol Version 4 (TCP/IPv4) Properties": the network window lists the
+adapters (status, IPv4 address, automatic / manual settings, DNS servers); Properties... (or a double click) opens the
+dialog: automatic or manual address, subnet mask, default gateway, preferred / alternate DNS server, and Advanced...
+(several addresses, gateways with metric, interface metric, ordered DNS list, DNS suffix). The checks and questions of
+Windows (loopback, multicast, host part all 0 / 1, gateway outside the subnet, address in use, APIPA, conflict after
+applying). "Keep these settings on the boot stick" stores them in `<stick>\MyPE\config\network.ini` (one section per
+MAC address); `net on` applies them again. Command line:
+`net ip <index|MAC|name> show|dhcp|static <ip>/<prefix>[,...] [gw=<gw>[:metric]] [dns=a,b|auto] [metric=auto|N] [suffix=x] [/save] [/quiet]`
+(rc 2 usage, 5 adapter not found, 8 invalid, 4 busy, 9 not applied, 10 address conflict).
+
+**Settings kept on the boot stick** (the fixed or removable drive with `MyPE\mype-stick`), each window has a "Keep
+these settings on the boot stick" box: `MyPE\config\network.ini`, `touchpad.ini`, `datetime.ini`, `personalize.ini`,
+and the picture as `MyPE\config\wallpaper.jpg` / `.bmp`.
+
+**Dark mode**: `[ui] theme=dark|light` in `winpe-shellui.ini` (Personalize > app mode), otherwise the Windows choice
+`AppsUseLightTheme`; the windows of the utility (network, IP properties, display, date & time, touchpad, personalize,
+BitLocker) follow it.
 
 **Volume icon**: level / mute icon of the default playback device, volume window (slider, Mute, Mixer), menu (Mute,
 Volume mixer, Sound settings); follows device changes and live scale changes.
@@ -231,6 +265,7 @@ All files below are **Microsoft files from the ADK or from the matching `install
 | UI utility (`WinPE-ShellUI.exe`) | WinPE-WMI (brightness of laptop panels, `root\wmi`) | `iphlpapi`, `setupapi`, `cfgmgr32`, `newdev`, `dnsapi`, `wpeutil`, `drvload` (in WinPE); `dxva2.dll` (DDC/CI brightness of external monitors, loaded at run time); `ieframe.dll` (URI parsing: without it `start ms-settings:...` fails with "The specified module could not be found") |
 | Network window / Wi-Fi | (WinRE base: networking present) | network services `BFE MpsSvc nsi Dhcp Dnscache NlaSvc lmhosts LanmanWorkstation`; Wi-Fi: `WlanSvc` (depends on `nativewifip`, `RpcSs`, `Ndisuio`, `wcmsvc`), `Wcmsvc` (`wcmsvc.dll`, `wcmapi.dll`, `wcmcsp.dll`; in its **own** svchost group - sharing WlanSvc's froze WinPE), `wlanapi.dll` (loaded at run time), `nwifi.sys`, WLAN profile / security DLLs; the `Control\NetworkSetup2\Filters` keys of the Native WiFi filters (without them NativeWifiP does not start and there is no WLAN interface); NIC / Wi-Fi drivers (the in-box ones from `install.wim` load in WinPE; some newer vendor drivers do not) |
 | Volume icon | none | Core Audio (`AudioSrv`, `AudioEndpointBuilder`, `mmdevapi.dll`, `audioses.dll`), the in-box audio driver packages (`hdaudbus`, `hdaudio`, `ks`, `wdmaudio`, `usbaudio2`, ...), optional `SndVol.exe` (mixer) and `mmsys.cpl` (Sound panel) |
+| Agent, Quick settings, Date & time, Personalize | none | `comdlg32` (picture dialog), `ws2_32` (SNTP), `dwmapi` (dark title bars, optional); on-screen keyboard tile: `osk.exe`, `OskSupport.dll`, `en-US\osk.exe.mui` (not in WinPE: from `install.wim`) |
 | Live display scale | none | `user32` DisplayConfig (in WinPE); the shell's manifest is system DPI aware |
 | `WinPE-ShellStart.exe` | none | `wpeinit` (in WinPE); `cmd.exe` as the rescue prompt |
 | `Set-DisplayLayout.ps1` + `DisplayLayout.dll` | WinPE-WMI, WinPE-NetFx, WinPE-Scripting, WinPE-PowerShell | .NET Framework 4 (`Add-Type` of the DLL) |

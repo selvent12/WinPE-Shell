@@ -798,6 +798,7 @@ static void ConfirmText(void)
 
 static LRESULT CALLBACK ConfirmProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+{ LRESULT ctlc_; if (UiCtlColor(m, wp, lp, &ctlc_)) return ctlc_; }
     switch (m) {
     case WM_TIMER:
         if (wp == TM_COUNTDOWN && g.confirming) {
@@ -853,6 +854,7 @@ static void ShowConfirm(void)
     g.countdown = REVERT_SECONDS;
     ConfirmText();
     EnableWindow(g.hwnd, FALSE);
+    UiDarkWindow(g.confirm);
     ShowWindow(g.confirm, SW_SHOW);
     ForceForeground(g.confirm);
     SetFocus(b);
@@ -1197,6 +1199,7 @@ static void OnCommand(int id, int code)
 
 static LRESULT CALLBACK DisplayProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+{ LRESULT ctlc_; if (UiCtlColor(m, wp, lp, &ctlc_)) return ctlc_; }
     switch (m) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -1371,6 +1374,7 @@ int DisplayWindow(const wchar_t *uri, int argc, wchar_t **argv)
     GetWindowRect(g.hwnd, &rc);
     SetWindowPos(g.hwnd, NULL, mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - (rc.right - rc.left)) / 2,
                  mi.rcWork.top + max(0, ((mi.rcWork.bottom - mi.rcWork.top) - (rc.bottom - rc.top)) / 2), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    UiDarkWindow(g.hwnd);
     ShowWindow(g.hwnd, SW_SHOW);
     ForceForeground(g.hwnd);
     if (g.selectRotation) SetFocus(Ctl(IDC_ROT));

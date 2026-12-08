@@ -16,10 +16,11 @@
 #define CAL_MUTEX  L"Local\\WinPE-Shell.Calendar"
 #define IDC_CAL_MONTH 301
 #define IDC_CAL_TEXT  302
+#define IDC_CAL_LINK  303
 #define CAL_TIMER     1
 
 static struct {
-    HWND wnd, month, text;
+    HWND wnd, month, text, link;    /* link: "Date and time settings" (datetime window) */
     HFONT font, big;
     double s;
 } C;
@@ -55,10 +56,12 @@ static void CalLayout(const RECT *work)
     SendMessageW(C.month, MCM_GETMINREQRECT, 0, (LPARAM)&mc);
     pad = CS(12); textH = CS(52);
     w = (mc.right - mc.left) + 2 * pad;
-    h = textH + (mc.bottom - mc.top) + 3 * pad;
+    h = textH + (mc.bottom - mc.top) + 3 * pad + CS(26);
     if (w < CS(260)) w = CS(260);
     MoveWindow(C.text, pad, pad, w - 2 * pad, textH, FALSE);
     MoveWindow(C.month, (w - (mc.right - mc.left)) / 2, 2 * pad + textH, mc.right - mc.left, mc.bottom - mc.top, FALSE);
+    MoveWindow(C.link, pad, h - pad - CS(22), w - 2 * pad, CS(22), FALSE);
+    SendMessageW(C.link, WM_SETFONT, (WPARAM)C.font, TRUE);
     x = work->right - w - CS(12); y = work->bottom - h - CS(12);
     if (x < work->left) x = work->left;
     if (y < work->top) y = work->top;
@@ -84,8 +87,15 @@ static LRESULT CALLBACK CalProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         InvalidateRect(h, NULL, TRUE);
         return 0;
     }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDC_CAL_LINK && HIWORD(wp) == STN_CLICKED) { UiRunSelf(L"datetime"); DestroyWindow(h); }
+        return 0;
+    case WM_SETCURSOR:
+        if ((HWND)wp == C.link) { SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND)); return TRUE; }
+        break;
     case WM_CTLCOLORSTATIC:
         SetBkMode((HDC)wp, TRANSPARENT);
+        if ((HWND)lp == C.link) SetTextColor((HDC)wp, RGB(0, 95, 184));
         return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -131,6 +141,8 @@ int CalendarWindow(void)
     C.month = CreateWindowExW(0, MONTHCAL_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10,
                               C.wnd, (HMENU)(INT_PTR)IDC_CAL_MONTH, hi, NULL);
     if (!C.month) { Log(L"calendar: month calendar control failed err=%lu", GetLastError()); DestroyWindow(C.wnd); goto done; }
+    C.link = CreateWindowExW(0, L"STATIC", L"Date and time settings", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOTIFY | SS_NOPREFIX,
+                             0, 0, 10, 10, C.wnd, (HMENU)(INT_PTR)IDC_CAL_LINK, hi, NULL);
     CalText();
     CalLayout(&mi.rcWork);
     ShowWindow(C.wnd, SW_SHOW);
