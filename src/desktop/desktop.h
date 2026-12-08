@@ -48,7 +48,8 @@
 #define WPS_IDM_SHUTDOWN       0x7F03
 #define WPS_IDM_SYSPROPS       0x7F04
 #define WPS_IDM_RESTARTSHELL   0x7F05
-#define WPS_IDM_LAST           0x7F05
+#define WPS_IDM_PERSONALIZE    0x7F06
+#define WPS_IDM_LAST           0x7F06
 #define WPS_SV_IDLAST          (WPS_IDM_FIRST - 1)
 #define WPS_SHELL_EXIT_TIMEOUT 8000            // ms: clean exit for "Restart shell", then TerminateProcess
 #define WPS_EXIT_RESTART_REQUESTED 0x7F04      // process exit code after a requested restart (guard: 0x7F05)

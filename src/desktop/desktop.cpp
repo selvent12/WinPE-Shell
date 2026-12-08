@@ -33,6 +33,7 @@
 
 #include "../taskbar/desktopbar.h"
 #include "../taskbar/taskbar.h" // for PM_GET_LAST_ACTIVE
+#include <vector>
 
 static DWORD WINAPI ShellExitGuard(LPVOID);   // "Restart shell" (defined with the desktop menu entries)
 bool g_restart_requested = false;
@@ -271,6 +272,41 @@ DesktopWindow::~DesktopWindow()
 }
 
 
+// The View settings of the desktop (icon size, auto arrange, align to grid, show icons) chosen in its menu are kept
+// across a restart of the shell in HKCU\Software\WinPE-Shell\Desktop (HKCU lives in RAM: for this boot only).
+#define DESKVIEW_KEY TEXT("Software\\WinPE-Shell\\Desktop")
+static bool ReadDeskView(const TCHAR *name, DWORD &v)
+{
+    DWORD cb = sizeof(v);
+    return RegGetValue(HKEY_CURRENT_USER, DESKVIEW_KEY, name, RRF_RT_REG_DWORD, NULL, &v, &cb) == ERROR_SUCCESS;
+}
+
+static void SaveDeskView(IShellView *view)
+{
+    HKEY k;
+    if (RegCreateKeyEx(HKEY_CURRENT_USER, DESKVIEW_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    IFolderView2 *fv = NULL;
+    HRESULT hr = view ? view->QueryInterface(IID_IFolderView2, (void **)&fv) : E_POINTER;
+    DWORD flags = 0;
+    FOLDERVIEWMODE mode = FVM_ICON;
+    int size = 0;
+    if (SUCCEEDED(hr)) {
+        hr = fv->GetCurrentFolderFlags(&flags);
+        if (SUCCEEDED(hr)) hr = fv->GetViewModeAndIconSize(&mode, &size);
+        fv->Release();
+    }
+    if (SUCCEEDED(hr)) {
+        DWORD m = (DWORD)mode, s = (DWORD)size;
+        RegSetValueEx(k, TEXT("viewflags"), 0, REG_DWORD, (const BYTE *)&flags, sizeof(flags));
+        RegSetValueEx(k, TEXT("viewmode"), 0, REG_DWORD, (const BYTE *)&m, sizeof(m));
+        RegSetValueEx(k, TEXT("iconsize"), 0, REG_DWORD, (const BYTE *)&s, sizeof(s));
+        LOG(FmtString(TEXT("desktop: view kept (flags 0x%08x, mode %d, icon size %d)"), flags, (int)mode, size));
+    }
+    DWORD e = (DWORD)hr;    // 0 = kept; otherwise why not (diagnostics)
+    RegSetValueEx(k, TEXT("result"), 0, REG_DWORD, (const BYTE *)&e, sizeof(e));
+    RegCloseKey(k);
+}
+
 HWND DesktopWindow::Create()
 {
     static IconWindowClass wcDesktop(TEXT("Progman"), IDI_WINXSHELL, CS_DBLCLKS);
@@ -321,6 +357,13 @@ LRESULT DesktopWindow::Init(LPCREATESTRUCT pcs)
         fs.ViewMode = JCFG2_DEF("JS_DESKTOP", "viewmode", FVM_ICON).ToInt();
         defaultFlags = FWF_DESKTOP | FWF_ALIGNLEFT | FWF_NOCLIENTEDGE | FWF_NOSCROLL | FWF_BESTFITWINDOW | FWF_SNAPTOGRID; //|FWF_AUTOARRANGE;
         fs.fFlags = JCFG2_DEF("JS_DESKTOP", "viewflags", defaultFlags).ToInt();
+        DWORD keptFlags = 0, keptMode = 0, keptSize = 0;
+        bool kept = ReadDeskView(TEXT("viewflags"), keptFlags);
+        if (kept) {   // the View menu of the last shell of this boot
+            fs.fFlags = keptFlags;
+            if (ReadDeskView(TEXT("viewmode"), keptMode)) fs.ViewMode = keptMode;
+            ReadDeskView(TEXT("iconsize"), keptSize);
+        }
         /* PositionIcons() need remove FWF_SNAPTOGRID flag, but set the flag after the
            view be created need use IFolderView2 interface in windows vista or later. */
         ClientRect rect(_hwnd);
@@ -333,11 +376,14 @@ LRESULT DesktopWindow::Init(LPCREATESTRUCT pcs)
             g_Globals._hwndShellView = hWndView;
 
             int iconSize = JCFG2_DEF("JS_DESKTOP", "iconsize", 0).ToInt();
-            if (iconSize > 0) {
+            if (kept && keptSize > 0) iconSize = (int)keptSize;
+            if (iconSize > 0 || kept) {
                 IFolderView2 *pFolderView = NULL;
                 hr = _pShellView->QueryInterface(IID_IFolderView2, (void**)&pFolderView);
                 if (SUCCEEDED(hr)) {
-                    pFolderView->SetViewModeAndIconSize(FVM_ICON, iconSize);
+                    if (iconSize > 0) pFolderView->SetViewModeAndIconSize((FOLDERVIEWMODE)fs.ViewMode, iconSize);
+                    // flags CreateViewWindow does not apply on its own (auto arrange, hide icons)
+                    if (kept) pFolderView->SetCurrentFolderFlags(FWF_AUTOARRANGE | FWF_NOICONS | FWF_SNAPTOGRID, keptFlags);
                     pFolderView->Release();
                 }
             }
@@ -610,7 +656,7 @@ LRESULT DesktopWindow::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
 
     case WM_DESTROY:
 
-        ///@todo use IShellBrowser::GetViewStateStream() and _pShellView->SaveViewState() to store view state
+        SaveDeskView(_pShellView);
 
         if (SetShellWindow)
             SetShellWindow(0);
@@ -631,6 +677,7 @@ LRESULT DesktopWindow::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
         if (guard) CloseHandle(guard);
         _log_(TEXT("WinPE-Shell: restart shell requested - exiting"));
         if (g_Globals._hwndShellView) SaveDesktopLayout(::GetWindow(g_Globals._hwndShellView, GW_CHILD));   // the new shell puts it back
+        SaveDeskView(_pShellView);      // View menu settings, also put back by the new shell
         if (g_Globals._hwndDesktopBar) DestroyWindow(g_Globals._hwndDesktopBar);   // its destructor posts WM_QUIT
         DestroyWindow(_hwnd);
         return 0;   // no member access after DestroyWindow
@@ -1375,6 +1422,126 @@ static String ResolveWallpaperPath()
     return String(found.c_str());
 }
 
+// The desktop window covers the main display only: every other monitor gets a bottom-most window of its own with
+// the wallpaper drawn for its size (same style as the main display: stretch, tile or center on the background colour).
+namespace {
+const TCHAR MONWP_CLASS[] = TEXT("WinPE-Shell.MonitorWallpaper");
+std::vector<HWND> g_monWp;
+
+LRESULT CALLBACK MonWpProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        HBITMAP b = (HBITMAP)GetWindowLongPtr(h, GWLP_USERDATA);
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (b) {
+            HDC mdc = CreateCompatibleDC(dc);
+            HGDIOBJ o = SelectObject(mdc, b);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mdc, 0, 0, SRCCOPY);
+            SelectObject(mdc, o);
+            DeleteDC(mdc);
+        } else {
+            HBRUSH br = CreateSolidBrush(DESKTOP_BKCOLOR());
+            FillRect(dc, &rc, br);
+            DeleteObject(br);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_WINDOWPOSCHANGING: {   // stays under every window
+        WINDOWPOS *p = (WINDOWPOS *)lp;
+        p->hwndInsertAfter = HWND_BOTTOM;
+        p->flags &= ~SWP_NOZORDER;
+        p->flags |= SWP_NOACTIVATE;
+        return 0;
+    }
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_NCDESTROY: {
+        HBITMAP b = (HBITMAP)SetWindowLongPtr(h, GWLP_USERDATA, 0);
+        if (b) DeleteObject(b);
+        break;
+    }
+    }
+    return DefWindowProc(h, m, wp, lp);
+}
+
+BOOL CALLBACK MonWpEnum(HMONITOR hm, HDC, LPRECT, LPARAM lp)
+{
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfo(hm, &mi) && !(mi.dwFlags & MONITORINFOF_PRIMARY)) ((std::vector<RECT> *)lp)->push_back(mi.rcMonitor);
+    return TRUE;
+}
+
+HBITMAP MonWpRender(int w, int h, HBITMAP src, int sw, int sh, int style)
+{
+    HDC sdc = GetDC(NULL);
+    HDC dc = CreateCompatibleDC(sdc);
+    HBITMAP b = CreateCompatibleBitmap(sdc, w, h);
+    HGDIOBJ o = SelectObject(dc, b);
+    RECT rc = { 0, 0, w, h };
+    HBRUSH bk = CreateSolidBrush(DESKTOP_BKCOLOR());
+    FillRect(dc, &rc, bk);
+    DeleteObject(bk);
+    if (src && sw > 0 && sh > 0) {
+        if (style == STYLE_WP_TILE) {
+            HBRUSH pb = CreatePatternBrush(src);
+            SetBrushOrgEx(dc, 0, 0, NULL);
+            FillRect(dc, &rc, pb);
+            DeleteObject(pb);
+        } else {
+            HDC s = CreateCompatibleDC(sdc);
+            HGDIOBJ os = SelectObject(s, src);
+            if (style == STYLE_WP_CENTER) {
+                BitBlt(dc, (w - sw) / 2, (h - sh) / 2, sw, sh, s, 0, 0, SRCCOPY);
+            } else {
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, NULL);
+                StretchBlt(dc, 0, 0, w, h, s, 0, 0, sw, sh, SRCCOPY);
+            }
+            SelectObject(s, os);
+            DeleteDC(s);
+        }
+    }
+    SelectObject(dc, o);
+    DeleteDC(dc);
+    ReleaseDC(NULL, sdc);
+    return b;
+}
+
+void MonWpUpdate(HBITMAP src, int sw, int sh, int style)
+{
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEX wc = { sizeof(wc) };
+        wc.lpfnWndProc = MonWpProc;
+        wc.hInstance = g_Globals._hInstance;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.lpszClassName = MONWP_CLASS;
+        registered = RegisterClassEx(&wc) != 0;
+    }
+    for (HWND h : g_monWp) DestroyWindow(h);
+    g_monWp.clear();
+    std::vector<RECT> mons;
+    EnumDisplayMonitors(NULL, NULL, MonWpEnum, (LPARAM)&mons);
+    for (const RECT &r : mons) {
+        int w = r.right - r.left, h = r.bottom - r.top;
+        HWND wnd = CreateWindowEx(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, MONWP_CLASS, TEXT(""), WS_POPUP,
+                                  r.left, r.top, w, h, NULL, NULL, g_Globals._hInstance, NULL);
+        if (!wnd) continue;
+        SetWindowLongPtr(wnd, GWLP_USERDATA, (LONG_PTR)MonWpRender(w, h, src, sw, sh, style));
+        SetWindowPos(wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        g_monWp.push_back(wnd);
+    }
+    if (!mons.empty()) LOG(FmtString(TEXT("wallpaper: %d other monitor(s)"), (int)mons.size()));
+}
+}   // namespace
+
 LRESULT DesktopShellView::LoadWallpaper(BOOL fInitial)
 {
     EnterCriticalSection(&wpcs);
@@ -1395,6 +1562,8 @@ LRESULT DesktopShellView::LoadWallpaper(BOOL fInitial)
         ExpandEnvironmentStrings(wallpaper_path, _szBMPName, MAX_PATH);
         int x, y;
         _hbmWallp = SHLoadDIBitmap(_szBMPName, &x, &y);
+        // the picture really shown, for Personalize (SPI_GETDESKWALLPAPER still names the WinPE default)
+        RegSetKeyValue(HKEY_CURRENT_USER, DESKVIEW_KEY, TEXT("wallpaper"), REG_SZ, _szBMPName, (DWORD)((lstrlen(_szBMPName) + 1) * sizeof(TCHAR)));
         if (_hbmWallp) {
             _rcBitmapWp.right = x;
             _rcBitmapWp.bottom = y;
@@ -1407,6 +1576,7 @@ LRESULT DesktopShellView::LoadWallpaper(BOOL fInitial)
         _hbrWallp = CreatePatternBrush(hbmp);
         if (hbmp != _hbmWallp) DeleteObject(hbmp);
     }
+    MonWpUpdate(_hbmWallp, _rcBitmapWp.right, _rcBitmapWp.bottom, _fStyleWallp);
     LeaveCriticalSection(&wpcs);
 
     // need to repaint whole thing, so invalidate entire desktop window
@@ -1463,16 +1633,31 @@ void DesktopShellView::DrawDesktopBkgnd(HDC hdc)
     LeaveCriticalSection(&wpcs);
 }
 
+// SPI_SETDESKWALLPAPER (Personalize, "Set as desktop background"): the picture and its fit from
+// HKCU\Control Panel\Desktop (TileWallpaper 1 = tile; WallpaperStyle 0 = center, otherwise stretched)
 static BOOL UpdateWallpaper()
 {
     static TCHAR lastWPPath[MAX_PATH] = { 0 };
+    static int lastStyle = -1;
     TCHAR wpPath[MAX_PATH] = { 0 };
-    if (!SystemParametersInfo(SPI_GETDESKWALLPAPER, MAX_PATH, wpPath, 0)) return FALSE;
-    if (lstrcmpi(lastWPPath, wpPath) == 0) return FALSE;
+    if (!SystemParametersInfo(SPI_GETDESKWALLPAPER, MAX_PATH, wpPath, 0) || !wpPath[0]) {
+        DWORD cb = sizeof(wpPath);
+        if (RegGetValue(HKEY_CURRENT_USER, TEXT("Control Panel\\Desktop"), TEXT("Wallpaper"), RRF_RT_REG_SZ, NULL, wpPath, &cb) != ERROR_SUCCESS)
+            return FALSE;
+    }
+    TCHAR st[8] = { 0 }, tile[8] = { 0 };
+    DWORD cb = sizeof(st);
+    RegGetValue(HKEY_CURRENT_USER, TEXT("Control Panel\\Desktop"), TEXT("WallpaperStyle"), RRF_RT_REG_SZ, NULL, st, &cb);
+    cb = sizeof(tile);
+    RegGetValue(HKEY_CURRENT_USER, TEXT("Control Panel\\Desktop"), TEXT("TileWallpaper"), RRF_RT_REG_SZ, NULL, tile, &cb);
+    int style = !lstrcmp(tile, TEXT("1")) ? STYLE_WP_TILE : !lstrcmp(st, TEXT("0")) ? STYLE_WP_CENTER : STYLE_WP_STRETCH;
+    if (lstrcmpi(lastWPPath, wpPath) == 0 && style == lastStyle) return FALSE;   // the message comes twice
     _tcsncpy_s(lastWPPath, _countof(lastWPPath), wpPath, _TRUNCATE);
-    LOG(lastWPPath);
+    lastStyle = style;
+    LOG(FmtString(TEXT("wallpaper set: %s (style %d)"), wpPath, style));
     String strWallpaper(wpPath);
     SET_JCFG2("JS_DESKTOP", "wallpaper") = strWallpaper;
+    SET_JCFG2("JS_DESKTOP", "wallpaperstyle") = style;
     return TRUE;
 }
 
@@ -1889,7 +2074,7 @@ void SetSubMenuMap(HMENU hmenu, CtxMenuInterfaces *pcm_ifs, map<HMENU, CtxMenuIn
 // ---- desktop menu entries (README.md) ----
 // Configuration (WinXShell.jcfg), every field optional:
 //   "JS_DESKTOP": { "menu": { "<key>": { "command": "...", "parameters": "...", "text": "...", "hide": false } } }
-// keys: display, sysprops, cmdhere, restartshell, restart, shutdown. Without "command", restart / shutdown use the
+// keys: display, personalize, sysprops, cmdhere, restartshell, restart, shutdown. Without "command", restart / shutdown use the
 // shell's restart / shutdown dialogs (JS_STARTMENU.commands.reboot / shutdown) and restartshell ends the shell process
 // (the launcher restarts it).
 struct ShellMenuItem {
@@ -1903,6 +2088,7 @@ struct ShellMenuItem {
 
 static const ShellMenuItem s_shell_menu[] = {
     { WPS_IDM_DISPLAY,      0, TEXT("display"),      TEXT("Display settings"),         TEXT("ms-settings:display"), TEXT("") },
+    { WPS_IDM_PERSONALIZE,  0, TEXT("personalize"),  TEXT("Personalize"),              TEXT("ms-settings:personalization"), TEXT("") },
     { WPS_IDM_SYSPROPS,     0, TEXT("sysprops"),     TEXT("System properties"),        TEXT("control.exe"),         TEXT("sysdm.cpl") },
     { WPS_IDM_CMDHERE,      0, TEXT("cmdhere"),      TEXT("Open command window here"), TEXT("cmd.exe"),             TEXT("") },
     { WPS_IDM_RESTARTSHELL, 1, TEXT("restartshell"), TEXT("Restart shell"),            NULL,                        NULL },
