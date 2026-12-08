@@ -406,7 +406,7 @@ void DesktopWindow::RegisterHotkeys(BOOL unreg)
     // register hotkey WIN+E opening explorer
     AUTOREGISTERHOTKEY(unreg, _hwnd, IDHK_EXPLORER, MOD_WIN, 'E');
     AUTOREGISTERHOTKEY(unreg, _hwnd, IDHK_RUN, MOD_WIN, 'R');
-    AUTOREGISTERHOTKEY(unreg, _hwnd, IDHK_LOGOFF, MOD_WIN, 'L');
+    // no Win+L: WinPE has no logon session to lock or sign out of (it opened a log off dialog)
     if (g_Globals._hwndDesktopBar == (HWND)0 && !JCFG_NOSHOWDESKTOP()) {
         AUTOREGISTERHOTKEY(unreg, _hwnd, IDHK_DESKTOP, MOD_WIN, 'D');
     }
@@ -426,10 +426,6 @@ void DesktopWindow::ProcessHotKey(int id_hotkey)
 
     case IDHK_RUN:
         ShowLaunchDialog(_hwnd);
-        break;
-
-    case IDHK_LOGOFF:
-         ShowLogoffDialog(_hwnd);
         break;
 
     case IDHK_DESKTOP:
