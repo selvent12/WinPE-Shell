@@ -9,7 +9,7 @@ WinPE-Shell is a fork of the shell part of [PExplorer](https://github.com/slorel
 by slorelee), itself based on the ReactOS Explorer. It is built entirely from source with the Microsoft build tools;
 no prebuilt third-party binaries are used.
 
-> Status (v0.1.2): works in our own WinPE build (VMware; real hardware: AMD GPU with two monitors, Realtek Ethernet,
+> Status (v0.1.3): works in our own WinPE build (VMware; real hardware: AMD GPU with two monitors, Realtek Ethernet,
 > laptops with Intel 12th gen and Core Ultra CPUs; Wi-Fi tested in a VM with a USB Wi-Fi adapter). No fixed
 > folder: every program finds its configuration and logs next to its own exe (`<exe dir>\config`, `<exe dir>\logs`).
 
@@ -39,7 +39,8 @@ Screenshots: WinPE 26H2 in a VM at 150 % scale (`"style": "win11"`, the right co
   here; Ctrl copies, Alt makes shortcuts), files dropped from a file manager or onto a desktop folder / the Recycle
   Bin, New > Folder / Text Document renames the new item at once where the menu was opened, F2, copy / paste, Delete.
   Icon positions are kept across a refresh (F5) and a shell restart, one layout for each display scale and screen
-  size (in the registry, so in RAM in WinPE). Icon spacing follows the real icon size and label font.
+  size (in the registry, so in RAM in WinPE). Icon spacing follows the real icon size and label font, also after the
+  icon size is changed in the View menu or with Ctrl+Shift+1..4.
 - Taskbar with Start button, quick launch, task buttons, notification area and clock.
 - Task buttons as in Windows 11: the windows of one program are **grouped** on one button (`JS_TASKBAR.group_buttons`,
   default on; a second pill marks a group), **previews** of the windows above the button on hover (thumbnails, a list
@@ -87,7 +88,7 @@ Screenshots: WinPE 26H2 in a VM at 150 % scale (`"style": "win11"`, the right co
 | `WinPE-ShellUI touchpad` | **Mouse & touchpad**: cursor speed, sensitivity, taps, two-finger scroll, scrolling direction, pinch zoom, active with a mouse; mouse pointer speed and primary button |
 | `WinPE-ShellUI datetime [sync [server]]` | **Date & time**: time zone, daylight saving, set by hand, **Sync now** (SNTP, default `time.windows.com`); also from the calendar ("Date and time settings"). `datetime sync` without a window (rc 0 = synchronized) |
 | `WinPE-ShellUI personalize` | **Personalize**: background picture and fit (fill, tile, center), app mode light / dark |
-| `WinPE-ShellUI openwith <file>` | **Open with** (the Windows 11 dialog does not run in WinPE): the programs registered for the extension, then those of the Start menu and desktop, Browse...; "Always use this app" makes it the default for the extension (HKCU, this boot). The image registers it as the file verb "Open with..." and for files without a program |
+| `WinPE-ShellUI openwith <file>` | **Open with** (the Windows 11 dialog does not run in WinPE): the programs registered for the extension, then those of the Start menu and desktop, Browse...; "Always use this app" makes it the default for the extension (HKCU, this boot). The image registers it as the file verb "Open with..." and as the Debugger of `OpenWith.exe` (Image File Execution Options), so files without a program open it too: Windows runs `OpenWith.exe "<file>"`, or `OpenWith.exe -Embedding` as the COM server of their open verb (a double click), which the utility then serves |
 | `WinPE-ShellUI net ip <adapter> show\|dhcp\|static ...` | Manual IP / DNS from the command line (see Network) |
 | `WinPE-ShellUI bitlocker [X:] [/check]` | Unlocks BitLocker drives: locked drives, password, 48-digit recovery key or a key file (.BEK, "Key file..."); shows which of these unlock the selected drive and the recovery key ID (the one listed in the Microsoft account / company portal; drives encrypted by Windows itself have TPM + recovery key, and the TPM does not unlock in WinPE). BitLocker WMI through PowerShell; the secret goes on standard input, never on a command line or into a log. `/check` = only if a drive is locked (start-up step) |
 
@@ -277,7 +278,10 @@ All files below are **Microsoft files from the ADK or from the matching `install
   `startup.ini`, `display.json`) and `<dir>\logs\` (created at run time); the scripts and `DisplayLayout.dll` in
   `<dir>\bin\`.
 - **Registry** (offline): `Classes\ms-settings` and `ms-availablenetworks` -> `"<dir>\WinPE-ShellUI.exe" uri "%1"`; remove
-  leftover `DesktopBackground\Shell\*` verbs; per-user settings in `HKU\.DEFAULT` (the shell runs as SYSTEM); network
+  leftover `DesktopBackground\Shell\*` verbs; Open with: `Classes\*\shell\WinPE-OpenWith\command` ->
+  `"<dir>\WinPE-ShellUI.exe" openwith "%1"`, the native `*\shellex\ContextMenuHandlers\Open With` removed, and
+  `Image File Execution Options\OpenWith.exe` `Debugger` = `"<dir>\WinPE-ShellUI.exe" openwith` (the protected
+  `Unknown\shell\openas` key is not changed; no Windows file is replaced); per-user settings in `HKU\.DEFAULT` (the shell runs as SYSTEM); network
   off by default (`EnableNetwork=false` in `Unattend.xml`, services on demand, `Dnscache`, `WlanSvc` and `Wcmsvc`
   disabled at boot).
 - **Startup**: `winpeshl.ini` starts one long-running launcher that runs `wpeinit`, the startup steps (`net off /boot`,
@@ -289,7 +293,7 @@ All files below are **Microsoft files from the ADK or from the matching `install
 
 ## 6. Changes compared with upstream
 Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19). Releases: **v0.1.0** = 01-16,
-**v0.1.1** = 01-19, **v0.1.2** = 01-21 (see [Releases](https://github.com/selvent12/WinPE-Shell/releases)).
+**v0.1.1** = 01-19, **v0.1.2** = 01-21, **v0.1.3** = 01-22 (see [Releases](https://github.com/selvent12/WinPE-Shell/releases)).
 - **01-06** VS 2022 (v143) + Windows 11 SDK; no `-install` (no `Winlogon\Shell` write); no `Run`/`RunOnce` processing;
   no `wsock32`; empty / not-ready drives as empty folders; x64 clean (truncation warnings are errors).
 - **07** Desktop context menu (Display settings, System properties, Open command window here, Restart shell, Restart,
@@ -340,6 +344,18 @@ Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19). Releases:
   new item at once (the menu has the view as its site) and places it where the menu was opened;
   `IShellBrowser::GetViewStateStream`; a shell restart waits while icons are dragged; review fixes (equal labels,
   menu and drop target cleanup).
+- **22** Explorer-like features (v0.1.3): manual IP / DNS like the TCP/IPv4 Properties of Windows (network
+  window); taskbar grouping, window previews, middle click (new instance) and drag & drop onto task buttons; wallpaper
+  on every monitor, Personalize in the desktop menu, desktop View settings kept across a shell restart; no Win+L;
+  `WinPE-ShellUI` agent (Win+A Quick settings, Win+V clipboard history, settings of the boot stick applied at start,
+  X: without Recycle Bin), touchpad / mouse settings, date & time (time zones, SNTP sync), Personalize (picture, fit,
+  light / dark mode, kept on the stick), Open with, dark mode of the utility windows. Audit fixes: clipboard pictures
+  validated and limited (96 MB, items marked private not kept), SNTP answers checked (connected socket, echoed nonce,
+  unsynchronized servers refused), previews never wait more than 150 ms for a busy program, the stick wallpaper fit
+  applied once the desktop exists, Open with keeps the arguments of the registered command, IP check continues after
+  an accepted question, no "x" on group buttons, middle click limited to programs on the WinPE drive. Files without a
+  program open the Open with dialog (OpenWith.exe Debugger + its COM class served by the utility); icon spacing
+  follows an icon size change made in the View menu (the view changes it through `IListView`, without a message).
 
 ## 7. License and credits
 - Shell (`src/`): GNU LGPL 2.1 or later, as the upstream sources. Descends from the **ReactOS Explorer** (Copyright the
