@@ -508,30 +508,6 @@ static void RamDriveNoRecycle(void)
     }
 }
 
-/* files without a program open the Open with dialog of the utility (the one of Windows 11 does not run in WinPE;
-   the openas verb of the image is protected and its DelegateExecute (OpenWith.exe) still wins, so HKCU\Software\Classes
-   gets a verb of its own that is the default of Unknown) */
-static void OpenWithForUnknown(void)
-{
-    wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
-    const wchar_t *verb = L"WinPE-OpenWith", *text = L"Open with...";
-    HKEY k;
-    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return;
-    _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\" openwith \"%%1\"", exe);
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Unknown\\shell", 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
-        RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)verb, (DWORD)((wcslen(verb) + 1) * sizeof(wchar_t)));
-        RegCloseKey(k);
-    }
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Unknown\\shell\\WinPE-OpenWith", 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
-        RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)text, (DWORD)((wcslen(text) + 1) * sizeof(wchar_t)));
-        RegCloseKey(k);
-    }
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Unknown\\shell\\WinPE-OpenWith\\command", 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
-        RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
-        RegCloseKey(k);
-    }
-}
-
 int AgentMain(int argc, wchar_t **argv)
 {
     HANDLE mutex = CreateMutexW(NULL, TRUE, AG_MUTEX);
@@ -545,7 +521,6 @@ int AgentMain(int argc, wchar_t **argv)
     TouchpadApplySaved();
     PersonalizeApplySaved();
     RamDriveNoRecycle();
-    OpenWithForUnknown();
     ZeroMemory(&G, sizeof(G));
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc); wc.lpfnWndProc = AgentProc; wc.hInstance = hi; wc.lpszClassName = AG_CLASS;

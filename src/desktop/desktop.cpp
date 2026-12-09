@@ -753,11 +753,25 @@ HRESULT DesktopWindow::OnDefaultCommand(LPIDA pida)
 // Desktop icon spacing: the shell view takes it from the system icon metrics, which do not follow a live scale change
 // (icons overlapped, labels cut off). The cell is computed here from the real icon size and label font instead, and
 // replaces every spacing the shell view sets.
+static IShellView *s_deskShellView = NULL;     // the view of the desktop list (set by DesktopShellView)
+
 static LPARAM DesktopIconSpacing(HWND lv)
 {
     int cx = 0, cy = 0;
-    HIMAGELIST il = ListView_GetImageList(lv, LVSIL_NORMAL);
-    if (!il || !ImageList_GetIconSize(il, &cx, &cy) || cx <= 0 || cy <= 0) {
+    // the icon size of the view (View menu, Ctrl+Shift+1..4; logical pixels): the image list of the list does not follow
+    // a size changed while the desktop runs (medium icons got the cell of 46 px icons, VM test 2026-12-09)
+    if (s_deskShellView) {
+        IFolderView2 *fv = NULL;
+        FOLDERVIEWMODE mode;
+        int size = 0;
+        if (SUCCEEDED(s_deskShellView->QueryInterface(IID_IFolderView2, (void **)&fv))) {
+            if (SUCCEEDED(fv->GetViewModeAndIconSize(&mode, &size)) && size > 0 && size <= 256)
+                cx = cy = DPI_SX(size);
+            fv->Release();
+        }
+    }
+    HIMAGELIST il = cx > 0 ? NULL : ListView_GetImageList(lv, LVSIL_NORMAL);
+    if (cx <= 0 && (!il || !ImageList_GetIconSize(il, &cx, &cy) || cx <= 0 || cy <= 0)) {
         cx = GetSystemMetrics(SM_CXICON);
         cy = GetSystemMetrics(SM_CYICON);
     }
@@ -784,6 +798,11 @@ static LPARAM DesktopIconSpacing(HWND lv)
 // exits and put back when the new desktop is full, for each icon cell size and screen size (a layout made at 150% does not
 // fit 175%: going back to 150% brings the 150% layout back). In the registry, i.e. in RAM until the PE restarts.
 #define ID_TIMER_RESTORE_POSITIONS 816
+// icon size changed in the View menu (or Ctrl+Shift+1..4): the view changes it through the IListView interface of the
+// list, without any window message, and the list takes the system spacing for it (medium icons in 80 px cells, VM test
+// 2026-12-09). After the list painted, the cell is checked against the icon size of the view and set again, and the
+// icons are put on the grid of the new cell.
+#define ID_TIMER_SPACING_RECHECK 817
 static std::map<std::wstring, POINT> s_refreshPos;
 bool g_desktopDragging = false;
 static bool s_refreshArmed = false, s_refreshEmptied = false;
@@ -983,6 +1002,18 @@ static LRESULT CALLBACK DesktopListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             RestoreIconPositions(hwnd);
             return 0;
         }
+        if (wp == ID_TIMER_SPACING_RECHECK) {
+            KillTimer(hwnd, ID_TIMER_SPACING_RECHECK);
+            static DWORD forced = 0, forcedOver = 0;     // once per change: a list that keeps another spacing is left alone
+            DWORD want = (DWORD)DesktopIconSpacing(hwnd), have = (DWORD)SendMessage(hwnd, LVM_GETITEMSPACING, FALSE, 0);
+            if (want != have && !(want == forced && have == forcedOver)) {
+                forced = want; forcedOver = have;
+                SendMessage(hwnd, LVM_SETICONSPACING, 0, 0);
+                if (!s_restorePending)
+                    SendMessage(hwnd, LVM_ARRANGE, LVA_SNAPTOGRID, 0);
+            }
+            return 0;
+        }
         break;
     case WM_WINDOWPOSCHANGING: {   // new screen size: keep the layout made for the old one
         const WINDOWPOS *wpos = (const WINDOWPOS *)lp;
@@ -1003,6 +1034,7 @@ static LRESULT CALLBACK DesktopListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             s_layoutKey.clear();
         }
         s_appliedCell = (DWORD)cell;
+        SetTimer(hwnd, ID_TIMER_SPACING_RECHECK, 300, NULL);
         LRESULT res = DefSubclassProc(hwnd, msg, wp, cell);
         // the list does not erase the icons drawn at the old positions
         if (changed)
@@ -1016,7 +1048,11 @@ static LRESULT CALLBACK DesktopListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         if (msg != LVM_SETIMAGELIST || wp == LVSIL_NORMAL) SendMessage(hwnd, LVM_SETICONSPACING, 0, 0);
         return res;
     }
+    case WM_PAINT:
+        SetTimer(hwnd, ID_TIMER_SPACING_RECHECK, 300, NULL);
+        break;
     case WM_NCDESTROY:
+        KillTimer(hwnd, ID_TIMER_SPACING_RECHECK);
         RemoveWindowSubclass(hwnd, DesktopListProc, id);
         break;
     }
@@ -1028,6 +1064,7 @@ DesktopShellView::DesktopShellView(HWND hwnd, IShellView *pShellView)
        _pShellView(pShellView)
 {
     _hwndListView = GetNextWindow(hwnd, GW_CHILD);
+    s_deskShellView = pShellView;
     ShowWindow(_hwndListView, SW_HIDE);
     // work around for Windows NT, Win 98, ...
     // Without this the desktop has mysteriously only a size of 800x600 pixels.
@@ -1065,6 +1102,7 @@ DesktopShellView::DesktopShellView(HWND hwnd, IShellView *pShellView)
 
 DesktopShellView::~DesktopShellView()
 {
+    if (s_deskShellView == _pShellView) s_deskShellView = NULL;
     if (_hbmWallp) {
         DeleteObject(_hbmWallp);
         _hbmWallp = NULL;

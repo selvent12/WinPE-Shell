@@ -334,6 +334,136 @@ static HWND Ctl(const wchar_t *cls, const wchar_t *text, DWORD style, DWORD ex, 
 
 static BOOL CALLBACK SetFontCb(HWND c, LPARAM f) { SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE); return TRUE; }
 
+/* ---------------------------------------------------------------- in place of the COM server of OpenWith.exe
+
+   The shell runs "open" of a file without a program through the DelegateExecute class of Unknown\shell\Open
+   ({e44e9428-...}, the local server OpenWith.exe -Embedding). With OpenWith.exe sent here (Image File Execution Options)
+   this process must serve that class, otherwise the shell shows "Server execution failed" (VM test 2026-12-09): it takes
+   the file from IObjectWithSelection, and Execute starts the dialog in a process of its own. */
+
+static const CLSID CLSID_OpenWithExec = { 0xe44e9428, 0xbdbc, 0x4987, { 0xa0, 0x99, 0x40, 0xdc, 0x8f, 0xd2, 0x55, 0xe7 } };
+
+static struct {
+    IExecuteCommand ec;
+    IObjectWithSelection ows;
+    IClassFactory cf;
+    LONG ref;
+    IShellItemArray *sel;
+    wchar_t file[MAX_PATH];
+    DWORD thread;
+    BOOL done;
+} X;
+
+static HRESULT XQuery(REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IExecuteCommand)) *ppv = &X.ec;
+    else if (IsEqualIID(riid, &IID_IObjectWithSelection)) *ppv = &X.ows;
+    else { *ppv = NULL; return E_NOINTERFACE; }
+    InterlockedIncrement(&X.ref);
+    return S_OK;
+}
+static ULONG XAddRef(void) { return (ULONG)InterlockedIncrement(&X.ref); }
+static ULONG XRelease(void) { LONG r = InterlockedDecrement(&X.ref); return (ULONG)(r < 0 ? 0 : r); }
+
+static HRESULT STDMETHODCALLTYPE EcQI(IExecuteCommand *t, REFIID r, void **p) { (void)t; return XQuery(r, p); }
+static ULONG STDMETHODCALLTYPE EcAddRef(IExecuteCommand *t) { (void)t; return XAddRef(); }
+static ULONG STDMETHODCALLTYPE EcRelease(IExecuteCommand *t) { (void)t; return XRelease(); }
+static HRESULT STDMETHODCALLTYPE EcKeyState(IExecuteCommand *t, DWORD k) { (void)t; (void)k; return S_OK; }
+static HRESULT STDMETHODCALLTYPE EcParams(IExecuteCommand *t, LPCWSTR p) { (void)t; (void)p; return S_OK; }
+static HRESULT STDMETHODCALLTYPE EcPos(IExecuteCommand *t, POINT p) { (void)t; (void)p; return S_OK; }
+static HRESULT STDMETHODCALLTYPE EcShow(IExecuteCommand *t, int s) { (void)t; (void)s; return S_OK; }
+static HRESULT STDMETHODCALLTYPE EcNoUI(IExecuteCommand *t, BOOL n) { (void)t; (void)n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE EcDir(IExecuteCommand *t, LPCWSTR d) { (void)t; (void)d; return S_OK; }
+static HRESULT STDMETHODCALLTYPE EcExecute(IExecuteCommand *t)
+{
+    IShellItem *it = NULL;
+    wchar_t *path = NULL;
+    (void)t;
+    if (X.sel && SUCCEEDED(X.sel->lpVtbl->GetItemAt(X.sel, 0, &it)) && it) {
+        if (SUCCEEDED(it->lpVtbl->GetDisplayName(it, SIGDN_FILESYSPATH, &path)) && path) {
+            wcsncpy_s(X.file, _countof(X.file), path, _TRUNCATE);
+            CoTaskMemFree(path);
+        }
+        it->lpVtbl->Release(it);
+    }
+    X.done = TRUE;
+    PostThreadMessageW(X.thread, WM_QUIT, 0, 0);
+    return S_OK;
+}
+static IExecuteCommandVtbl EcVtbl = { EcQI, EcAddRef, EcRelease, EcKeyState, EcParams, EcPos, EcShow, EcNoUI, EcDir, EcExecute };
+
+static HRESULT STDMETHODCALLTYPE OsQI(IObjectWithSelection *t, REFIID r, void **p) { (void)t; return XQuery(r, p); }
+static ULONG STDMETHODCALLTYPE OsAddRef(IObjectWithSelection *t) { (void)t; return XAddRef(); }
+static ULONG STDMETHODCALLTYPE OsRelease(IObjectWithSelection *t) { (void)t; return XRelease(); }
+static HRESULT STDMETHODCALLTYPE OsSet(IObjectWithSelection *t, IShellItemArray *a)
+{
+    (void)t;
+    if (a) a->lpVtbl->AddRef(a);
+    if (X.sel) X.sel->lpVtbl->Release(X.sel);
+    X.sel = a;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE OsGet(IObjectWithSelection *t, REFIID r, void **p)
+{
+    (void)t;
+    if (!p) return E_POINTER;
+    *p = NULL;
+    return X.sel ? X.sel->lpVtbl->QueryInterface(X.sel, r, p) : E_FAIL;
+}
+static IObjectWithSelectionVtbl OsVtbl = { OsQI, OsAddRef, OsRelease, OsSet, OsGet };
+
+static HRESULT STDMETHODCALLTYPE CfQI(IClassFactory *t, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IClassFactory)) { *p = t; return S_OK; }
+    *p = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE CfAddRef(IClassFactory *t) { (void)t; return 2; }
+static ULONG STDMETHODCALLTYPE CfRelease(IClassFactory *t) { (void)t; return 1; }
+static HRESULT STDMETHODCALLTYPE CfCreate(IClassFactory *t, IUnknown *outer, REFIID r, void **p)
+{
+    (void)t;
+    if (outer) { if (p) *p = NULL; return CLASS_E_NOAGGREGATION; }
+    return XQuery(r, p);
+}
+static HRESULT STDMETHODCALLTYPE CfLock(IClassFactory *t, BOOL l) { (void)t; (void)l; return S_OK; }
+static IClassFactoryVtbl CfVtbl = { CfQI, CfAddRef, CfRelease, CfCreate, CfLock };
+
+static int OpenWithComServer(void)
+{
+    DWORD cookie = 0;
+    MSG msg;
+    HRESULT hr;
+    ZeroMemory(&X, sizeof(X));
+    X.ec.lpVtbl = &EcVtbl; X.ows.lpVtbl = &OsVtbl; X.cf.lpVtbl = &CfVtbl;
+    X.thread = GetCurrentThreadId();
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    hr = CoRegisterClassObject(&CLSID_OpenWithExec, (IUnknown *)&X.cf, CLSCTX_LOCAL_SERVER, REGCLS_SINGLEUSE, &cookie);
+    if (FAILED(hr)) { Log(L"openwith: COM server not registered (0x%08lx)", (unsigned long)hr); CoUninitialize(); return 1; }
+    SetTimer(NULL, 0, 30000, NULL);                 /* the shell calls within a moment; never stay behind */
+    while (!X.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_TIMER && !msg.hwnd) break;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    CoRevokeClassObject(cookie);
+    if (X.sel) { X.sel->lpVtbl->Release(X.sel); X.sel = NULL; }
+    CoUninitialize();
+    Log(L"openwith: COM call of the shell for '%s'", X.file[0] ? X.file : L"-");
+    if (X.file[0]) {
+        wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2 + 32];
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 1;
+        _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\" openwith \"%s\"", exe, X.file);
+        ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+        if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    }
+    return 0;
+}
+
 int OpenWithWindow(int argc, wchar_t **argv)
 {
     HINSTANCE hi = GetModuleHandleW(NULL);
@@ -346,12 +476,31 @@ int OpenWithWindow(int argc, wchar_t **argv)
     wchar_t title[MAX_PATH + 64];
     LVCOLUMNW col;
     int cx;
+    const wchar_t *arg = NULL;
+    BOOL viaIfeo = FALSE;
+    int a;
     ZeroMemory(&O, sizeof(O));
     O.rc = 1;
-    if (argc < 3 || !argv[2][0]) { Message(L"WinPE-ShellUI.exe openwith <file>"); return 2; }
+    /* also the Debugger of OpenWith.exe (Image File Execution Options, set by the MyPE builder): Windows runs
+       OpenWith.exe "<file>" for files without a program and OpenWith.exe -override "<file>" for "Choose another app";
+       that program ends with E_INVALIDARG in WinPE, so the system starts "WinPE-ShellUI.exe openwith <OpenWith.exe> ..." */
+    for (a = 2; a < argc; a++) {
+        const wchar_t *n = PathFindFileNameW(argv[a]);
+        if (a == 2 && !_wcsicmp(n, L"OpenWith.exe")) { viaIfeo = TRUE; continue; }
+        if (viaIfeo && (!_wcsicmp(argv[a], L"-Embedding") || !_wcsicmp(argv[a], L"/Embedding")))
+            return OpenWithComServer();                             /* started by COM: the file comes from the shell */
+        if (argv[a][0] == L'-' || argv[a][0] == L'/') continue;     /* -override ... */
+        if (argv[a][0]) { arg = argv[a]; break; }
+    }
+    if (!arg) {
+        if (viaIfeo) { Log(L"openwith: OpenWith.exe started without a file (ignored)"); return 0; }
+        Message(L"WinPE-ShellUI.exe openwith <file>");
+        return 2;
+    }
+    if (viaIfeo) Log(L"openwith: in place of OpenWith.exe");
     {
-        DWORD n = GetFullPathNameW(argv[2], MAX_PATH, O.file, NULL);
-        if (!n) wcsncpy_s(O.file, _countof(O.file), argv[2], _TRUNCATE);
+        DWORD n = GetFullPathNameW(arg, MAX_PATH, O.file, NULL);
+        if (!n) wcsncpy_s(O.file, _countof(O.file), arg, _TRUNCATE);
         else if (n >= MAX_PATH) { Message(L"The path of the file is too long to open it with another program."); return 1; }
     }
     wcsncpy_s(O.ext, _countof(O.ext), PathFindExtensionW(O.file), _TRUNCATE);
