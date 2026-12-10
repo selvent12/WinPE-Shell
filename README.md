@@ -258,13 +258,75 @@ refused. Network intent is kept in `HKLM\SOFTWARE\WinPE-Shell\Network` (`State`)
 ## 5. Using it in a WinPE image
 All files below are **Microsoft files from the ADK or from the matching `install.wim`**; nothing third-party is needed.
 
+### Minimal set (tested)
+The smallest set of parts found to work, added by hand to a mounted WinPE image (offline). Tested 2026-12-10 in a VM on
+a **clean** WinPE (`boot.wim` index 2 of the Windows 11 ISO 26300.9457) with `install.wim` of the **same** build:
+desktop, taskbar, Start menu, tray, clock menu, Adjust date/time, Quick settings, Display, Network, Open with, the
+Open/Save dialog, Personalize, shutdown dialog, `start ms-settings:display`, Notepad, Regedit and Task Manager work.
+Take every Windows file from `install.wim` of the same build as the WinPE image; mixing builds breaks it.
+
+> **A working Desktop Window Manager (DWM) is needed for all the options.** WinPE has no DWM, and this set does
+> not add one. Without it the windows keep the classic frames, and drivers for real graphics cards (WDDM) can leave
+> no display at all. In the test, the VMware SVGA driver gave a black screen, so the test VM uses the Basic Display
+> driver at its default resolution. Copying the DWM files of `install.wim` is not enough: `dwm.exe` then crashes in a loop
+> (`dwmcore.dll`, `0x8007007F`, a missing function). Each crash opens a new session, and the mouse stops working.
+> Making DWM work is up to whoever builds the WinPE image. WinPE-Shell does not provide it. Without DWM the shell
+> runs, but with the limits above.
+
+**Files of WinPE-Shell** (`<dir>` = folder of the UI utility, e.g. `X:\WinPE-Shell`)
+
+| File | Notes |
+|---|---|
+| `X:\Program Files\WinPE-Shell\WinPE-Shell.exe` + `WinPE-Shell.jcfg` | the shell; `.jcfg`: `JS_TASKBAR` `win11`, `JS_STARTMENU` `win11`, optional `JS_FILEEXPLORER.3rd_filename` (file manager) |
+| `<dir>\WinPE-ShellUI.exe`, `<dir>\WinPE-ShellStart.exe` | UI utility, start-up launcher |
+| `<dir>\config\winpe-shellui.ini` (UTF-16): `display=enabled`, `network=enabled`, `[network] mode=manual` | without it the Display / Network windows only say "not available" |
+| `<dir>\config\startup.ini` (UTF-16): `wpeinit`, `[run]` `tray-vol`, `tray-bat`, `agent`, `tray-net`, `[shell]` | start-up steps, keys `1`..`64` run in order |
+| `<dir>\bin\Set-DisplayLayout.ps1`, `Show-SystemInfo.ps1`, `DisplayLayout.dll` | optional, need PowerShell (see Dependencies) |
+| `Windows\System32\winpeshl.ini`: `[LaunchApps]` `%SYSTEMDRIVE%\<dir>\WinPE-ShellStart.exe` | without a running `winpeshl` entry WinPE reboots |
+| Start menu shortcuts in `ProgramData\Microsoft\Windows\Start Menu\Programs` | Command Prompt, Regedit, Notepad, Task Manager, Network (`WinPE-ShellUI.exe open network`), Display (`open display`), Snipping Tool (`snip`) |
+
+**Windows files from `install.wim`** (each was missing in the clean image)
+
+| Files | Why |
+|---|---|
+| `System32\ieframe.dll`, **`MLANG.dll`** (+ `en-US\*.mui`) | ShellExecute of a URL protocol: without `ieframe` "module not found"; without `MLANG` (loaded on demand) it **hangs** and the handler never starts |
+| `Windows\SystemResources\*.mun` of every binary in the image | Windows 11 keeps icons and dialogs there: without them the Open/Save dialog crashes and MMC fails |
+| `Fonts\segoeui.ttf`, `SegUIVar.ttf`, `SegoeIcons.ttf` | WinPE has Segoe UI only in italic / bold / light: **all text was italic**; the Windows 11 icon font |
+| `System32\timedate.cpl` (+ `.mui`) | Adjust date/time in the clock menu |
+| `System32\themeservice.dll`, `themeui.dll` (+ `.mui`), `Resources\Themes\aero.theme`, `Resources\Themes\aero\shell\NormalColor\shellstyle.dll` (+ `.mui`) | the Themes service that applies `aero.msstyles` (WinPE has the style, not the service); controls are drawn in the Windows 11 style |
+| `Windows\Cursors\*` named in `aero.theme` | WinPE has no `Cursors` folder: once the theme is applied the pointer is invisible without them |
+| **not** `dwm.exe`, `uDWM.dll`, `dwmcore.dll`, `dxgi.dll`, `d3d11.dll`, `dcomp.dll`, ... | see the DWM note above |
+
+**Registry** (offline: `SOFTWARE`, `SYSTEM`, `DEFAULT` hives of the image)
+
+| Key / value | Why |
+|---|---|
+| `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`: the three fonts above | register the fonts |
+| `SOFTWARE\Classes\CLSID` copied from `install.wim` (backup/restore privileges, no ACL change) | WinPE keeps only part of the COM classes: `ms-settings:` ended with "Class not registered" |
+| `SOFTWARE\Classes\ms-settings`, `ms-availablenetworks` (`URL Protocol`) `\shell\open\command` = `"<dir>\WinPE-ShellUI.exe" uri "%1"` | Windows Settings links open the UI utility |
+| `SOFTWARE\Classes\*\shell\WinPE-OpenWith\command` = `"<dir>\WinPE-ShellUI.exe" openwith "%1"`; `Image File Execution Options\OpenWith.exe` `Debugger` = `"<dir>\WinPE-ShellUI.exe" openwith` | the Windows 11 Open with dialog ends at once in WinPE |
+| `SYSTEM\ControlSet001\Services\Themes` from `install.wim`; `SYSTEM\Setup\AllowStart\Themes`; `Themes` added to `SOFTWARE\...\Svchost` `netsvcs` | the Themes service may start in WinPE |
+| `SOFTWARE\Microsoft\Windows\CurrentVersion\Themes` from `install.wim`; `HKU\.DEFAULT\...\CurrentVersion\Themes`: `CurrentTheme` = `X:\Windows\Resources\Themes\aero.theme`, `InstallVisualStyle` = `%ResourceDir%\Themes\Aero\Aero.msstyles`, `InstallVisualStyleColor` = `NormalColor`, `InstallVisualStyleSize` = `NormalSize`, `SetupVersion` = `10` | the theme to apply |
+| `HKU\.DEFAULT\...\Explorer\Advanced`: `Hidden=2`, `ShowSuperHidden=0`, `HideFileExt=0` | the shell runs as SYSTEM; no hidden files on the desktop |
+
+**Optional**
+- Folder windows: a file manager such as Explorer++ in `JS_FILEEXPLORER.3rd_filename` (`"3rd_open_arguments": "\"%s\""`);
+  the native folder window hangs in WinPE.
+- Drivers: `Add-WindowsDriver` on the mounted image only stages them (Device Manager problem 18). Install them at start-up
+  with a `startup.ini` step, e.g.
+  `1=wait600|cmd.exe /d /c for %f in (X:\Windows\INF\oem*.inf) do drvload.exe "%f"`.
+  Graphics drivers need DWM (see above).
+- PowerShell (WinPE-WMI, NetFx, Scripting, PowerShell): `Set-DisplayLayout.ps1` as a start-up step, `Show-SystemInfo.ps1`.
+
+Not covered: audio, Wi-Fi (see Dependencies) and a working DWM.
+
 ### Dependencies
 
 | Needed by | WinPE optional components (ADK `WinPE_OCs`) | Files / services (from `install.wim` unless in WinPE already) |
 |---|---|---|
 | Shell (`WinPE-Shell.exe`) | none | `shell32`, `comctl32` v6, `shlwapi`, `uxtheme`, `dwmapi`, `msimg32` (in WinPE); the **`Windows\SystemResources\*.mun`** of every binary in the image (Windows 11 keeps system icons there: without them the Open/Save dialog crashes and MMC fails); the `en-US\*.mui` of every added file |
 | Folder windows (optional) | none | a file manager such as Explorer++ (`JS_FILEEXPLORER.3rd_filename`); the native folder window hangs in WinPE |
-| UI utility (`WinPE-ShellUI.exe`) | WinPE-WMI (brightness of laptop panels, `root\wmi`) | `iphlpapi`, `setupapi`, `cfgmgr32`, `newdev`, `dnsapi`, `wpeutil`, `drvload` (in WinPE); `dxva2.dll` (DDC/CI brightness of external monitors, loaded at run time); `ieframe.dll` (URI parsing: without it `start ms-settings:...` fails with "The specified module could not be found") |
+| UI utility (`WinPE-ShellUI.exe`) | WinPE-WMI (brightness of laptop panels, `root\wmi`) | `iphlpapi`, `setupapi`, `cfgmgr32`, `newdev`, `dnsapi`, `wpeutil`, `drvload` (in WinPE); `dxva2.dll` (DDC/CI brightness of external monitors, loaded at run time); `ieframe.dll` + `MLANG.dll` and the `Classes\CLSID` of `install.wim` (ShellExecute of `ms-settings:`, see the quick start) |
 | Network window / Wi-Fi | (WinRE base: networking present) | network services `BFE MpsSvc nsi Dhcp Dnscache NlaSvc lmhosts LanmanWorkstation`; Wi-Fi: `WlanSvc` (depends on `nativewifip`, `RpcSs`, `Ndisuio`, `wcmsvc`), `Wcmsvc` (`wcmsvc.dll`, `wcmapi.dll`, `wcmcsp.dll`; in its **own** svchost group - sharing WlanSvc's froze WinPE), `wlanapi.dll` (loaded at run time), `nwifi.sys`, WLAN profile / security DLLs; the `Control\NetworkSetup2\Filters` keys of the Native WiFi filters (without them NativeWifiP does not start and there is no WLAN interface); NIC / Wi-Fi drivers (the in-box ones from `install.wim` load in WinPE; some newer vendor drivers do not) |
 | Volume icon | none | Core Audio (`AudioSrv`, `AudioEndpointBuilder`, `mmdevapi.dll`, `audioses.dll`), the in-box audio driver packages (`hdaudbus`, `hdaudio`, `ks`, `wdmaudio`, `usbaudio2`, ...), optional `SndVol.exe` (mixer) and `mmsys.cpl` (Sound panel) |
 | Agent, Quick settings, Date & time, Personalize | none | `comdlg32` (picture dialog), `ws2_32` (SNTP), `dwmapi` (dark title bars, optional); on-screen keyboard tile: `osk.exe`, `OskSupport.dll`, `en-US\osk.exe.mui` (not in WinPE: from `install.wim`) |
