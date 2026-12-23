@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004 Martin Fuchs
  *
@@ -85,6 +86,7 @@ struct ExplorerCmd {
            _mdi(false),
            _valid_path(false)
     {
+        szPath[0] = '\0';
     }
 
     ExplorerCmd(LPCTSTR url, bool mdi)
@@ -94,6 +96,7 @@ struct ExplorerCmd {
            _mdi(mdi),
            _valid_path(true)   //@@
     {
+        szPath[0] = '\0';
     }
 
     bool    ParseCmdLine(LPCTSTR lpCmdLine);

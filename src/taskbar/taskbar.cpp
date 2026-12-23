@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -431,6 +432,18 @@ LRESULT CALLBACK PreviewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProc(h, msg, wp, lp);
 }
 
+// do n thumbnails fit in one row on the monitor of the button? (the same test as in PreviewLayout)
+bool PreviewThumbsFit(const RECT &btn, int n)
+{
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfo(MonitorFromRect(&btn, MONITOR_DEFAULTTONEAREST), &mi))
+        return true;
+    int cw, ch, pad, title, tmw, tmh;
+    g_pv.list = false;
+    PreviewMetrics(&cw, &ch, &pad, &title, &tmw, &tmh);
+    return n * (cw + pad) + pad <= (mi.rcWork.right - mi.rcWork.left) - 2 * pad;
+}
+
 void PreviewShow(HWND toolbar, int ownerId, const RECT &btn, const std::vector<HWND> &wins, bool thumbs, bool sticky)
 {
     if (!g_pv.hwnd) {
@@ -454,6 +467,8 @@ void PreviewShow(HWND toolbar, int ownerId, const RECT &btn, const std::vector<H
     g_pv.sticky = sticky;
     g_pv.miss = 0;
     int cw, ch, pad, title, tmw, tmh;
+    if (thumbs && !PreviewThumbsFit(btn, (int)wins.size()))
+        thumbs = false;     // shown as a list: no pictures of the windows needed
     g_pv.list = !thumbs;
     PreviewMetrics(&cw, &ch, &pad, &title, &tmw, &tmh);
     for (size_t i = 0; i < wins.size(); i++) {
@@ -525,7 +540,7 @@ TaskBar::~TaskBar()
     if (g_SetTaskmanWindow)
         (*g_SetTaskmanWindow)(0);
 
-    SystemParametersInfo(SPI_GETMINIMIZEDMETRICS, sizeof(_mmMetrics_org), &_mmMetrics_org, 0);
+    SystemParametersInfo(SPI_SETMINIMIZEDMETRICS, sizeof(_mmMetrics_org), &_mmMetrics_org, 0);
 }
 
 HWND TaskBar::Create(HWND hwndParent)
@@ -876,6 +891,8 @@ MF_BYCOMMAND | ((cond)?MF_ENABLED:MF_GRAYED))
 void TaskBar::ShowAppSystemMenu(TaskBarMap::iterator it)
 {
     HWND hTaskWindow = it->first;
+    if (IsHungAppWindow(hTaskWindow))   // it could not carry out a command of the menu, and the taskbar would wait for it
+        return;
     HMENU hmenu = GetSystemMenu(it->first, FALSE);
 
     if (hmenu) {
@@ -886,12 +903,8 @@ void TaskBar::ShowAppSystemMenu(TaskBarMap::iterator it)
         wndpl.length = sizeof(WINDOWPLACEMENT);
         GetWindowPlacement(hTaskWindow, &wndpl);
         UINT showCmd = wndpl.showCmd;
-        DWORD taskbarThreadID = GetWindowThreadProcessId(_hwnd, NULL);
-        DWORD taskWindowThreadID = GetWindowThreadProcessId(hTaskWindow, NULL);
-
-        AttachThreadInput(taskbarThreadID, taskWindowThreadID, TRUE);
-        SetWindowPos(hTaskWindow, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
-        AttachThreadInput(taskbarThreadID, taskWindowThreadID, FALSE);
+        // no AttachThreadInput: with a program that stops answering it would block the input of the taskbar too
+        SetWindowPos(hTaskWindow, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 
         if (GetClassLongPtr(hTaskWindow, GCL_STYLE) & CS_NOCLOSE)
             DeleteMenu(hmenu, SC_CLOSE, MF_BYCOMMAND);
@@ -902,8 +915,9 @@ void TaskBar::ShowAppSystemMenu(TaskBarMap::iterator it)
         ENABLESYSMENUITEM(hmenu, SC_MINIMIZE, showCmd != SW_SHOWMINIMIZED);
         ENABLESYSMENUITEM(hmenu, SC_MAXIMIZE, showCmd != SW_SHOWMAXIMIZED);
 
-        SendMessage(hTaskWindow, WM_INITMENUPOPUP, (WPARAM)hmenu, MAKELPARAM(0, TRUE));
-        SendMessage(hTaskWindow, WM_INITMENU, (WPARAM)hmenu, 0);
+        DWORD_PTR res;
+        SendMessageTimeout(hTaskWindow, WM_INITMENUPOPUP, (WPARAM)hmenu, MAKELPARAM(0, TRUE), SMTO_ABORTIFHUNG, 200, &res);
+        SendMessageTimeout(hTaskWindow, WM_INITMENU, (WPARAM)hmenu, 0, SMTO_ABORTIFHUNG, 200, &res);
 
         int cmd = TrackPopupMenu(hmenu, TPM_RETURNCMD | TPM_RECURSE, pt.x, pt.y, 0, _hwnd, NULL);
 
@@ -915,17 +929,34 @@ void TaskBar::ShowAppSystemMenu(TaskBarMap::iterator it)
 }
 
 
+// Icon messages of one window: runs on the thread of the taskbar, so a busy program costs 200 ms once, not up to four
+// seconds: after the first timeout it is not asked again.
+struct IconQuery {
+    HWND hwnd;
+    bool dead;
+
+    IconQuery(HWND h) : hwnd(h), dead(IsHungAppWindow(h) != FALSE) {}
+
+    void ask(HICON &hIcon, UINT msg, WPARAM wparam)
+    {
+        if (hIcon || dead)
+            return;
+        DWORD_PTR res = 0;
+        if (SendMessageTimeout(hwnd, msg, wparam, 0, SMTO_ABORTIFHUNG, 200, &res))
+            hIcon = (HICON)res;
+        else
+            dead = true;
+    }
+};
+
 HICON get_window_icon_small(HWND hwnd)
 {
     HICON hIcon = 0;
+    IconQuery query(hwnd);
 
-    SendMessageTimeout(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 1000, (PDWORD_PTR)&hIcon);
-
-    if (!hIcon)
-        SendMessageTimeout(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG, 1000, (PDWORD_PTR)&hIcon);
-
-    if (!hIcon)
-        SendMessageTimeout(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 1000, (PDWORD_PTR)&hIcon);
+    query.ask(hIcon, WM_GETICON, ICON_SMALL2);
+    query.ask(hIcon, WM_GETICON, ICON_SMALL);
+    query.ask(hIcon, WM_GETICON, ICON_BIG);
 
     if (!hIcon)
         hIcon = (HICON)GetClassLongPtr(hwnd, GCL_HICONSM);
@@ -933,8 +964,7 @@ HICON get_window_icon_small(HWND hwnd)
     if (!hIcon)
         hIcon = (HICON)GetClassLongPtr(hwnd, GCL_HICON);
 
-    if (!hIcon)
-        SendMessageTimeout(hwnd, WM_QUERYDRAGICON, 0, 0, 0, 1000, (PDWORD_PTR)&hIcon);
+    query.ask(hIcon, WM_QUERYDRAGICON, 0);
 
     return hIcon;
 }
@@ -942,14 +972,11 @@ HICON get_window_icon_small(HWND hwnd)
 HICON get_window_icon_big(HWND hwnd, bool allow_from_class)
 {
     HICON hIcon = 0;
+    IconQuery query(hwnd);
 
-    SendMessageTimeout(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 1000, (PDWORD_PTR)&hIcon);
-
-    if (!hIcon)
-        SendMessageTimeout(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 1000, (PDWORD_PTR)&hIcon);
-
-    if (!hIcon)
-        SendMessageTimeout(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG, 1000, (PDWORD_PTR)&hIcon);
+    query.ask(hIcon, WM_GETICON, ICON_BIG);
+    query.ask(hIcon, WM_GETICON, ICON_SMALL2);
+    query.ask(hIcon, WM_GETICON, ICON_SMALL);
 
     if (allow_from_class) {
         if (!hIcon)
@@ -959,8 +986,7 @@ HICON get_window_icon_big(HWND hwnd, bool allow_from_class)
             hIcon = (HICON)GetClassLongPtr(hwnd, GCL_HICONSM);
     }
 
-    if (!hIcon)
-        SendMessageTimeout(hwnd, WM_QUERYDRAGICON, 0, 0, 0, 1000, (PDWORD_PTR)&hIcon);
+    query.ask(hIcon, WM_QUERYDRAGICON, 0);
 
     return hIcon;
 }
@@ -1118,7 +1144,6 @@ BOOL CALLBACK TaskBar::EnumWndProc(HWND hwnd, LPARAM lparam)
 
                 SendMessage(pThis->_htoolbar, TB_SETBUTTONINFO, entry._id, (LPARAM)&info);
 
-                entry._title.~String();
                 entry._title = title;
             }
         }
@@ -1150,7 +1175,7 @@ void TaskBar::Refresh()
     //EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()), EnumWndProc, (LPARAM)_htoolbar);
 
     set<int> btn_idx_to_delete;
-    set<HBITMAP> hbmp_to_delete;
+    vector<HWND> wnd_to_delete;
 
     for (TaskBarMap::iterator it = _map.begin(); it != _map.end(); ++it) {
         TaskBarEntry &entry = it->second;
@@ -1158,7 +1183,7 @@ void TaskBar::Refresh()
         if (!entry._used && entry._id) {
             // store button indexes to remove
             btn_idx_to_delete.insert(entry._btn_idx);
-            hbmp_to_delete.insert(entry._hbmp);
+            wnd_to_delete.push_back(it->first);
             entry._id = 0;
         }
     }
@@ -1169,8 +1194,7 @@ void TaskBar::Refresh()
             int idx = *it;
 
             if (!SendMessage(_htoolbar, TB_DELETEBUTTON, idx, 0))
-                MessageBoxW(NULL, L"failed to delete button", NULL, MB_OK);
-
+                LOG(TEXT("taskbar: failed to delete a button"));    // no message box: it would run in every refresh
 
             for (TaskBarMap::iterator it2 = _map.begin(); it2 != _map.end(); ++it2) {
                 TaskBarEntry &entry = it2->second;
@@ -1195,21 +1219,16 @@ void TaskBar::Refresh()
 
         }
 
-        for (set<HBITMAP>::iterator it = hbmp_to_delete.begin(); it != hbmp_to_delete.end(); ++it) {
-            HBITMAP hbmp = *it;
-#if 0
-            TBREPLACEBITMAP tbrepl = {0, (UINT_PTR)hbmp, 0, 0};
-            SendMessage(_htoolbar, TB_REPLACEBITMAP, 0, (LPARAM)&tbrepl);
-#endif
-            DeleteObject(hbmp);
-
-            for (TaskBarMap::iterator it = _map.begin(); it != _map.end(); ++it)
-                if (it->second._hbmp == hbmp) {
-                    if (it->second._hicon)
-                        DestroyIcon(it->second._hicon);
-                    _map.erase(it);
-                    break;
-                }
+        // by window and not by bitmap: an entry without a bitmap was never removed
+        for (vector<HWND>::iterator w = wnd_to_delete.begin(); w != wnd_to_delete.end(); ++w) {
+            TaskBarMap::iterator it = _map.find(*w);
+            if (it == _map.end())
+                continue;
+            if (it->second._hbmp)
+                DeleteObject(it->second._hbmp);
+            if (it->second._hicon)
+                DestroyIcon(it->second._hicon);
+            _map.erase(it);
         }
 
         ResizeButtons();
@@ -1532,6 +1551,9 @@ LRESULT CALLBACK TaskBar::ToolbarSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             self->NewInstance(it);
         return 0;
     }
+    case WM_DESTROY:
+        RevokeDragDrop(hwnd);       // the drop target has a pointer to the task bar
+        break;
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, ToolbarSubclass, 1);
         break;

@@ -3,10 +3,10 @@
 <assemblyIdentity
     version="1.0.0.0"
     processorArchitecture="*"
-    name="WinXShell"
+    name="WinPE-Shell"
     type="win32"
 />
-<description>WinXShell</description>
+<description>WinPE-Shell</description>
 <dependency>
     <dependentAssembly>
         <assemblyIdentity

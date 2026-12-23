@@ -1,4 +1,5 @@
-﻿
+﻿// Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md.
+
 #include <string>
 #include <fstream>
 #include <sstream>
@@ -55,15 +56,21 @@ StringCodeChange(LPCCH src, UINT _srcCode, std::string &dest, UINT _destCode)
 
     if (_srcCode != CP_UNICODE) {
         len = MultiByteToWideChar(_srcCode , 0, (LPCCH)src, -1, NULL, 0);
-        srcTemp = new TCHAR[len];
+        if (len <= 0) {
+            dest.clear();
+            return;
+        }
+        srcTemp = new WCHAR[len];
         MultiByteToWideChar(_srcCode , 0, (LPCCH)src, -1, srcTemp, len);
     }
 
+    dest.clear();
     len = WideCharToMultiByte(_destCode, 0, srcTemp, -1, NULL, 0, NULL, NULL);
-    destTemp = new CHAR[len];
-    WideCharToMultiByte(_destCode, 0, srcTemp, -1, destTemp, len, NULL, NULL);
-
-    dest = destTemp;
+    if (len > 0) {
+        destTemp = new CHAR[len];
+        WideCharToMultiByte(_destCode, 0, srcTemp, -1, destTemp, len, NULL, NULL);
+        dest = destTemp;
+    }
 
     if (_srcCode != CP_UNICODE) delete []srcTemp;
     delete []destTemp;
@@ -77,6 +84,10 @@ StringCodeChange(LPCCH src, UINT _srcCode, std::wstring &dest, UINT _destCode)
 
     if (_srcCode != CP_UNICODE) {
         len = MultiByteToWideChar(_srcCode, 0, (LPCCH)src, -1, NULL, 0);
+        if (len <= 0) {
+            dest.clear();
+            return;
+        }
         destTemp = new WCHAR[len];
         MultiByteToWideChar(_srcCode, 0, (LPCCH)src, -1, destTemp, len);
     }
@@ -87,13 +98,8 @@ StringCodeChange(LPCCH src, UINT _srcCode, std::wstring &dest, UINT _destCode)
 string
 ReadTextFile(string_t filename)
 {
-    string ansi_filename;
-#ifdef UNICODE
-    StringCodeChange((LPCCH)filename.c_str(), CP_UNICODE, ansi_filename, CP_ACP);
-#else
-    ansi_filename = filename;
-#endif
-    ifstream t(ansi_filename);
+    // the wide name: a conversion to the ANSI code page loses the characters it does not have
+    ifstream t(filename.c_str());
     stringstream buffer;
     buffer << t.rdbuf();
     string contents(buffer.str());
@@ -107,7 +113,10 @@ void Merge_JCfg(Object *dst, Object *src, UINT flags)
             (*dst)[it->first] = it->second;
         } else {
             if (it->second.GetType() == ObjectVal) {
-                Merge_JCfg((*dst)[it->first].RefObject(), it->second.RefObject(), flags);
+                if ((*dst)[it->first].GetType() == ObjectVal)
+                    Merge_JCfg((*dst)[it->first].RefObject(), it->second.RefObject(), flags);
+                else
+                    (*dst)[it->first] = it->second;     // a section that is not an object is of no use
             } else {
                 if (flags & JCFG_MERGEFLAG_OVERWRITE) {
                     (*dst)[it->first] = it->second;
@@ -204,11 +213,16 @@ Load_JCfg(string_t filename)
         } else {
              StringCodeChange((LPCCH)pstr, CP_UTF8, cstr, CP_ACP);
         }
-        jcfg = Deserialize(cstr).ToObject();
-        Update_KeyName(&jcfg);
-        Merge_JCfg(&jcfg, &def_config, JCFG_MERGEFLAG_NONE);
+        // a damaged .jcfg must not leave the user without a shell: use the defaults
+        try {
+            jcfg = Deserialize(cstr).ToObject();
+            Update_KeyName(&jcfg);
+            Merge_JCfg(&jcfg, &def_config, JCFG_MERGEFLAG_NONE);
+        } catch (const std::exception &) {
+            OutputDebugStringW(L"WinPE-Shell: the .jcfg file is not valid JSON, using the default configuration\n");
+            jcfg = def_config;
+        }
     }
-    Object test = jcfg[TEXT("JS_DESKTOP")].ToObject();
     g_JCfg = jcfg;
 
     JCfg_init();
@@ -233,6 +247,11 @@ ExpendJString(Value *v)
     string_t val = v->ToString();
     if (val.length() < 3) return;
     if (val[0] != TEXT('#')) return;
+    if (val.compare(0, 4, TEXT("#{#}")) == 0) {         // a text that begins with a real '#'
+        *v = TEXT("#") + val.substr(4);
+        return;
+    }
+    if (val.find(TEXT("#{"), 1) == string_t::npos) return;  // nothing to expand ("#ff8000")
     val = val.substr(1);
     for (Object::ValueMap::iterator it = g_JVARMap.begin(); it != g_JVARMap.end(); ++it) {
         string_t exp = TEXT("#{") + it->first + TEXT("}");
@@ -300,10 +319,11 @@ JValueToColor(Value val)
 {
     if (val.GetType() == ArrayVal) {
         Array arr_rgb = val.ToArray();
-        return RGB(arr_rgb[0].ToInt(), arr_rgb[1].ToInt(), arr_rgb[2].ToInt());
+        if (arr_rgb.size() < 3) return 0;
+        return RGB(arr_rgb[0].ToInt(0), arr_rgb[1].ToInt(0), arr_rgb[2].ToInt(0));
     } else if (val.GetType() == StringVal) {
         string_t color_str = val.ToString();
-        return std::stol(color_str, nullptr, 0);
+        return (COLORREF)_tcstoul(color_str.c_str(), NULL, 0);
     } else if (val.GetType() == IntVal) {
         return (COLORREF)val.ToInt();
     }
@@ -328,7 +348,7 @@ bool
 JCfg_GetDesktopBarUseSmallIcon()
 {
     static bool inited = false;
-    bool usesmallicon = false;
+    static bool usesmallicon = false;
     if (!inited) {
         inited = true;
         Value v = JCFG2("JS_TASKBAR", "smallicon");

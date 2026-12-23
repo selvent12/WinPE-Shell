@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -27,6 +28,7 @@
 
 
 #include <precomp.h>
+#include <vssym32.h>
 #include <Uxtheme.h>
 #include "../resource.h"    // for ID_GO_BACK, ...
 
@@ -270,7 +272,7 @@ LRESULT CALLBACK Window::WindowWndProc(HWND hwnd, UINT nmsg, WPARAM wparam, LPAR
 
         case WM_NCDESTROY:
             delete pThis;
-            return 0;
+            return DefWindowProc(hwnd, nmsg, wparam, lparam);   // frees the window's text and menu data
 
         default:
             return pThis->WndProc(nmsg, wparam, lparam);
@@ -312,9 +314,10 @@ SubclassedWindow::SubclassedWindow(HWND hwnd)
 LRESULT CALLBACK SubclassedWindow::SubclassedWndProc(HWND hwnd, UINT nmsg, WPARAM wparam, LPARAM lparam)
 {
     SubclassedWindow *pThis = GET_WINDOW(SubclassedWindow, hwnd);
-    assert(pThis);
+    if (!pThis)
+        return DefWindowProc(hwnd, nmsg, wparam, lparam);
 
-    if (pThis) {
+    {
         switch (nmsg) {
         case WM_COMMAND:
             if (!pThis->Command(LOWORD(wparam), HIWORD(wparam)))
@@ -330,9 +333,11 @@ LRESULT CALLBACK SubclassedWindow::SubclassedWndProc(HWND hwnd, UINT nmsg, WPARA
         case WM_CREATE:
             return pThis->Init((LPCREATESTRUCT)lparam);
 
-        case WM_NCDESTROY:
+        case WM_NCDESTROY: {
+            WNDPROC org = pThis->_orgWndProc;
             delete pThis;
-            return 0;
+            return CallWindowProc(org, hwnd, nmsg, wparam, lparam);     // the control frees its own data here
+        }
 
         default:
             return pThis->WndProc(nmsg, wparam, lparam);
@@ -635,7 +640,7 @@ int Window::MessageLoop()
 {
     MSG msg;
     static BOOL isNoDesktopItems = JCFG2_DEF("JS_DESKTOP", "no_items", false).ToBool();
-    while (GetMessage(&msg, 0, 0, 0)) {
+    while (GetMessage(&msg, 0, 0, 0) > 0) {
         try {
             if (pretranslate_msg(&msg))
                 continue;
@@ -655,6 +660,8 @@ int Window::MessageLoop()
             }
         } catch (COMException &e) {
             HandleException(e, 0);
+        } catch (const std::exception &e) {     // e.g. a value of the wrong type in the configuration
+            LOG(FmtString(TEXT("message loop: exception: %hs"), e.what()));
         }
     }
 
@@ -723,7 +730,7 @@ INT_PTR Dialog::DoModal(UINT nid, CREATORFUNC_INFO creator, const void *info, HW
     Lock lock(GetStaticWindowData()._create_crit_sect); // protect access to s_window_creator and s_new_info
 
     s_window_creator = (CREATORFUNC) creator;
-    s_new_info = NULL;
+    s_new_info = info;
 
     ///@todo call Window::pretranslate_msg()
 
@@ -1027,9 +1034,12 @@ void PictureButton::DrawItem(LPDRAWITEMSTRUCT dis)
     } else {
         FillRect(dis->hDC, &dis->rcItem, _hBrush);
         HTHEME hTheme = OpenThemeData(_hwnd, L"Button");
-        if (hTheme)
-            DrawThemeBackground(hTheme, dis->hDC, DFC_BUTTON, state, &dis->rcItem, NULL);
-        else
+        if (hTheme) {
+            // part and state numbers of the theme, not those of DrawFrameControl
+            int pbs = (dis->itemState & ODS_DISABLED) ? PBS_DISABLED : (dis->itemState & ODS_SELECTED) ? PBS_PRESSED : PBS_NORMAL;
+            DrawThemeBackground(hTheme, dis->hDC, BP_PUSHBUTTON, pbs, &dis->rcItem, NULL);
+            CloseThemeData(hTheme);
+        } else
             DrawFrameControl(dis->hDC, &dis->rcItem, DFC_BUTTON, state);
     }
 
@@ -1387,7 +1397,7 @@ INT_PTR PropertySheetDialog::DoModal(int start_page)
     ret = 0;
     MSG msg;
 
-    while (GetMessage(&msg, 0, 0, 0)) {
+    while (GetMessage(&msg, 0, 0, 0) > 0) {
         try {
             if (Window::pretranslate_msg(&msg))
                 continue;

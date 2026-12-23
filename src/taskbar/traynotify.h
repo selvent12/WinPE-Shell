@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004 Martin Fuchs
  *
@@ -184,6 +185,7 @@ protected:
     int     Notify(int id, NMHDR *pnmh);
 
     void    UpdateIcons();
+    bool    RemoveIcon(const NotifyIconIndex &idx);     // with its icon copy; UpdateIcons() must follow
     void    Paint();
     void    Refresh(bool do_refresh = false);
     void    CancelModes();

@@ -1,3 +1,4 @@
+// Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md.
 
 
 #include <precomp.h>
@@ -19,7 +20,7 @@
                 = { l, w1, w2, { b1, b2,  b3,  b4,  b5,  b6,  b7,  b8 } }
 
 DEF_GUID(CLSID_UsersFiles, 0x59031a47, 0x3f72, 0x44a7, 0x89, 0xc5, 0x55, 0x95, 0xfe, 0x6b, 0x30, 0xee);//59031A47-3F72-44A7-89c5-5595fe6b30ee
-DEF_GUID(CLSID_MyDocuments, 0x450d8fba, 0xad25, 0x11d0, 0x98, 0xa8, 0x08, 0x95, 0x00, 0x36, 0x1b, 0x03);//450d8fba-ad25-11d0-98a8-0800361b1103
+DEF_GUID(CLSID_MyDocuments, 0x450d8fba, 0xad25, 0x11d0, 0x98, 0xa8, 0x08, 0x00, 0x36, 0x1b, 0x11, 0x03);//450d8fba-ad25-11d0-98a8-0800361b1103
 
 //#include "../utility/window.h"
 
@@ -124,6 +125,12 @@ LRESULT WINAPI MinButtonHooker(int code, WPARAM wParam, LPARAM lParam)
 HWND FileExplorerWindow::Create(HWND hwnd, String path)
 {
     HWND hFrame = Create();
+    if (!hFrame) {
+        // without a window nobody ends the message loop of a separate folder process
+        if (!g_Globals._desktop_mode)
+            PostQuitMessage(1);
+        return 0;
+    }
     BOOL dwmEnabled = FALSE;
 
     BOOL minbutton_hook = JCFG2_DEF("JS_FILEEXPLORER", "minbutton_hook", false).ToBool();
@@ -153,7 +160,11 @@ HWND FileExplorerWindow::Create(HWND hwnd, String path)
     }
 
     String *dirpath = new String(path);
-    PostMessage(hFrame, WM_OPENDIALOG, (WPARAM)hFrame, (LPARAM)dirpath);
+    if (!PostMessage(hFrame, WM_OPENDIALOG, (WPARAM)hFrame, (LPARAM)dirpath)) {
+        delete dirpath;
+        DestroyWindow(hFrame);
+        return 0;
+    }
     return hFrame;
 }
 
@@ -210,17 +221,19 @@ int FileExplorerWindow::OpenDialog(HWND hwnd, String path)
     // Create an event handling object, and hook it up to the dialog.
     IFileDialogEvents *pfde = NULL;
     hr = CFileDialogEventHandler_CreateInstance(IID_PPV_ARGS(&pfde));
-    if (FAILED(hr)) goto end;
-    DWORD dwCookie = -1;
-    pDlg->Advise(pfde, &dwCookie);
-    if (FAILED(hr)) goto end;
-    //PostMessage(hwnd, WM_CUSTOMDIALOG, (WPARAM)pDlg, (LPARAM)0);
-    // Show the dialog.
-    hr = pDlg->Show(hwnd);
+    if (SUCCEEDED(hr)) {
+        DWORD dwCookie = 0;
+        hr = pDlg->Advise(pfde, &dwCookie);
+        if (SUCCEEDED(hr)) {
+            //PostMessage(hwnd, WM_CUSTOMDIALOG, (WPARAM)pDlg, (LPARAM)0);
+            // Show the dialog.
+            hr = pDlg->Show(hwnd);
 
-    // Unhook the event handler
-    if (dwCookie != -1) pDlg->Unadvise(dwCookie);
-end:
+            // Unhook the event handler
+            pDlg->Unadvise(dwCookie);
+        }
+        pfde->Release();
+    }
     pDlg->Release();
     return 0;
 }
@@ -233,8 +246,8 @@ static int CustomFileDialog(IFileOpenDialog *pfd)
     if (FAILED(hr)) return -1;
     HWND hwndDialog;
     hr = pWindow->GetWindow(&hwndDialog);
-    if (FAILED(hr)) return 0;
     pWindow->Release();
+    if (FAILED(hr)) return 0;
 
     // Disable non-client area rendering on the window.
     //DWMNCRENDERINGPOLICY ncrp = DWMNCRP_DISABLED;
@@ -351,8 +364,9 @@ IFACEMETHODIMP CFileDialogEventHandler::OnFileOk(IFileDialog *pDlg)
             //PathCchRemoveFileSpec
             _tcsncpy_s(path, _countof(path), pwsz, _TRUNCATE);
             PathRemoveFileSpec(path);
-            SetCurrentDirectory(path);
-            launch_file(g_Globals._hwndDesktop, pwsz);
+            // only the new program gets this directory: the shell itself must not sit in a folder of a stick
+            // (it could not be removed, and programs would be searched there)
+            launch_file(g_Globals._hwndDesktop, pwsz, SW_SHOWNORMAL, NULL, path);
             CoTaskMemFree(pwsz);
         }
         pItem->Release();
@@ -378,113 +392,6 @@ HRESULT CFileDialogEventHandler_CreateInstance(REFIID riid, void **ppv)
     return hr;
 }
 
-HWND WINAPI MyGetShellWindow()
-{
-    return 0;
-}
-
-/*
-    Hook the GetShellWindow() function for forcing this return 0,
-    so the SHChangeNotifyRegisterThread() will create a thread for
-    dealing with shell change notifification that would autorefresh
-    the OpenFileDialg's content when you add, rename, copy or delete
-    files/folders.
-
-    hackercode for x86 (5 bytes):
-    --------------------------------
-    JMP <user function addr> - <hook system function addr> - 5
-    --------------------------------
-
-    hackercode for x64 (12 bytes):
-    --------------------------------
-    mov rax, <user function addr>
-    push rax
-    ret
-    --------------------------------
-
- */
-static void HookGetShellWindow()
-{
-    static HMODULE hUser32Dll = NULL;
-    /* default false (audit 2026-11-28): it patches USER32 code in this process; README already recommends false */
-    static BOOL hookAPI = JCFG2_DEF("JS_FILEEXPLORER", "hook_GetShellWindow", false).ToBool();
-#ifdef _WIN64
-    int shellcode_len = 12;
-#else
-    int shellcode_len = 5;
-#endif
-    if (!hookAPI || hUser32Dll) return;
-    hUser32Dll = GetModuleHandle(TEXT("USER32"));
-    if (!hUser32Dll) return;
-    void *pAddr = NULL;
-    pAddr = GetProcAddress(hUser32Dll, "GetShellWindow");
-
-    DWORD lpflOldProtect = 0;
-    if (!pAddr) return;
-    /* only the bytes that are written; the old protection is restored and the instruction cache flushed
-       (the old code compared the protection flags with the code length and left the page RWX) */
-    if (VirtualProtect(pAddr, shellcode_len, PAGE_EXECUTE_READWRITE, &lpflOldProtect)) {
-        DWORD tmp = 0;
-#ifdef _WIN64
-        BYTE HackCode[12] = { 0x48, 0xb8 };
-        HackCode[10] = 0x50;
-        HackCode[11] = 0xc3;
-        long long dwJmpAddr = (long long)MyGetShellWindow;
-        memcpy(&HackCode[2], &dwJmpAddr, 8);
-#else
-        BYTE HackCode[5] = { 0xe9 };
-        DWORD dwJmpAddr = (DWORD)MyGetShellWindow - (DWORD)pAddr - 5;
-        memcpy(&HackCode[1], &dwJmpAddr, 4);
-#endif
-        memcpy(((unsigned char *)pAddr), HackCode, shellcode_len);
-        FlushInstructionCache(GetCurrentProcess(), pAddr, shellcode_len);
-        VirtualProtect(pAddr, shellcode_len, lpflOldProtect, &tmp);
-    }
-    return;
-}
-
-/*
-_SCNGetWindow
-00007FFF7E053608
-...
-00007FFF7E053643  e8 xx xx xx xx call        _GetDesktop (07FFF7DFBD95Ch)
-00007FFF7E053648  48 85 c0       test        rax,rax
-00007FFF7E05364B  74             je         _SCNGetWindow+6Ch (07FFF7E053674h)
-                  74->EB ---> je->jmp
-*/
-/*
-static void Shell32DllHacker()
-{
-    static HMODULE hShell32Dll = NULL;
-    static BOOL shell32_hacker = JCFG2_DEF("JS_FILEEXPLORER", "shell32_hacker", false).ToBool();
-#ifdef _WIN64
-    static String strRVAddr = JCFG2_DEF("JS_FILEEXPLORER", "shell32x64_hacker_addr", TEXT("0x0")).ToString();
-    static String strCode = JCFG2_DEF("JS_FILEEXPLORER", "shell32x64_hacker_code", TEXT("\u00EB")).ToString();
-#else
-    static String strRVAddr = JCFG2_DEF("JS_FILEEXPLORER", "shell32x86_hacker_addr", TEXT("0x0")).ToString();
-    static String strCode = JCFG2_DEF("JS_FILEEXPLORER", "shell32x86_hacker_code", TEXT("\u00EB")).ToString();
-#endif
-    if (!shell32_hacker || hShell32Dll) return;
-    hShell32Dll = GetModuleHandle(TEXT("SHELL32"));
-    if (!hShell32Dll) return;
-    void *pAddr = NULL;
-    //pAddr = GetProcAddress(hShell32Dll, "SHChangeNotifyRegister");
-    int iRVAddr = std::stoi(strRVAddr, 0, 16);
-    pAddr = (unsigned char *)hShell32Dll + iRVAddr + 0xC00;
-    DWORD lpflOldProtect = 0;
-    if (!pAddr) return;
-    if (VirtualProtect(pAddr, 16, PAGE_EXECUTE_READWRITE, &lpflOldProtect)) {
-        size_t iCodeLen = strCode.length();
-        LPCTSTR pCode = strCode.c_str();
-        //a little trick for UNICODE
-        for (int i = 0;i < iCodeLen;i++) {
-            memcpy(((unsigned char *)pAddr) + i, pCode + i, 1);
-        }
-    }
-    return;
-}
-*/
-
 #ifndef ROSSHELL
 void explorer_show_frame(int cmdShow, LPTSTR lpCmdLine)
 {
@@ -507,14 +414,47 @@ void explorer_show_frame(int cmdShow, LPTSTR lpCmdLine)
     if (lpCmdLine)
         cmd.ParseCmdLine(lpCmdLine);
 
-    if (g_Globals._hwndDesktopBar == (HWND)0) {
-        HookGetShellWindow();
-    }
-
     // create main window
     FileExplorerWindow::Create(NULL, cmd._path.c_str());
 }
 #endif
+
+// "%s" in an ..._arguments setting is replaced by the text itself. The setting is not a printf format: any other % in it
+// would read the stack ("%%" stays a way to write "%"). A folder is put between quotes if it has a blank or a comma (the
+// command line of the shell is split at commas) and the setting does not already do it.
+static String ExpandOpenArguments(const String &pattern, LPCTSTR arg, bool is_path, bool third_party)
+{
+    String res;
+
+    if (!arg)
+        arg = TEXT("");
+
+    for (size_t i = 0; i < pattern.length(); i++) {
+        if (pattern[i] != '%' || i + 1 >= pattern.length()) {
+            res += pattern[i];
+        } else if (pattern[i + 1] == '%') {
+            res += '%';
+            ++i;
+        } else if (pattern[i + 1] != 's') {
+            res += '%';
+        } else {
+            bool quoted = i > 0 && pattern[i - 1] == '"';
+            bool quote = is_path && !quoted && _tcspbrk(arg, TEXT(" \t,"));
+            size_t l = _tcslen(arg);
+
+            if (quote)
+                res += '"';
+            res += arg;
+            // "D:\" : the usual argument parser would take \" as a quote character
+            if (is_path && third_party && (quoted || quote) && l && arg[l - 1] == '\\')
+                res += '\\';
+            if (quote)
+                res += '"';
+            ++i;
+        }
+    }
+    return res;
+}
 
 int explorer_open_frame(int cmdShow, LPTSTR lpCmdLine, int mode)
 {
@@ -538,7 +478,7 @@ int explorer_open_frame(int cmdShow, LPTSTR lpCmdLine, int mode)
         else if (mode == EXPLORER_OPEN_QUICKLAUNCH) {
             explorer_open = JCFG2_DEF("JS_QUICKLAUNCH", "open_arguments", TEXT("")).ToString();
         }
-        explorer_parameters = FmtString(explorer_open, lpCmdLine);
+        explorer_parameters = ExpandOpenArguments(explorer_open, lpCmdLine, false, false);
         launch_file(g_Globals._hwndDesktop, explorer_path.c_str(), cmdShow, explorer_parameters.c_str());
         return 1;
     }
@@ -550,7 +490,7 @@ int explorer_open_frame(int cmdShow, LPTSTR lpCmdLine, int mode)
         explorer_open = JCFG2_DEF("JS_QUICKLAUNCH", "3rd_open_arguments", TEXT("")).ToString();
     }
 
-    explorer_parameters = FmtString(explorer_open, lpCmdLine);
+    explorer_parameters = ExpandOpenArguments(explorer_open, lpCmdLine, false, false);
     launch_file(g_Globals._hwndDesktop, explorer_path.c_str(), cmdShow, explorer_parameters.c_str());
     return 0;
 }
@@ -569,13 +509,17 @@ int OpenShellFolders(HWND hwnd, LPIDA pida)
         SFGAOF attribs = SFGAO_FOLDER;
         HRESULT hr = parentfolder->GetAttributesOf(1, &pidl, &attribs);
 
-        String explorer_path = JCFG2_DEF("JS_FILEEXPLORER", "3rd_filename", TEXT("%s")).ToString();
+        String explorer_path = JCFG2_DEF("JS_FILEEXPLORER", "3rd_filename", TEXT("")).ToString();
         int mutil_open_interval = JCFG2_DEF("JS_FILEEXPLORER", "open_interval", 500).ToInt();
         String explorer_open;
-        if (!explorer_path.empty()) {
-            explorer_open = JCFG2_DEF("JS_DESKTOP", "3rd_open_arguments", TEXT("%s")).ToString();
+        bool third_party = !explorer_path.empty();
+        // JS_DESKTOP can have its own arguments; otherwise the ones of JS_FILEEXPLORER, as the README says
+        if (third_party) {
+            explorer_open = JCFG2_DEF("JS_FILEEXPLORER", "3rd_open_arguments", TEXT("%s")).ToString();
+            explorer_open = JCFG2_DEF("JS_DESKTOP", "3rd_open_arguments", explorer_open.c_str()).ToString();
         } else {
-            explorer_open = JCFG2_DEF("JS_DESKTOP", "open_arguments", TEXT("%s")).ToString();
+            explorer_open = JCFG2_DEF("JS_FILEEXPLORER", "open_arguments", TEXT("%s")).ToString();
+            explorer_open = JCFG2_DEF("JS_DESKTOP", "open_arguments", explorer_open.c_str()).ToString();
         }
 
         if (SUCCEEDED(hr)) {
@@ -584,7 +528,7 @@ int OpenShellFolders(HWND hwnd, LPIDA pida)
                     ShellPath pidl_abs = ShellPath(pidl).create_absolute_pidl(parent_pidl);
                     LOG(FmtString(TEXT("FileExplorer::OpenShellFolders(): pidl_abs=%s"), (LPCTSTR)FileSysShellPath(pidl_abs)));
 
-                    String explorer_parameters;
+                    String folder;
                     SHDESCRIPTIONID desc = { 0 };
                     SHGetDataFromIDList(parentfolder, pidl, SHGDFIL_DESCRIPTIONID, &desc, sizeof(desc));
                     if (desc.dwDescriptionId == SHDID_ROOT_REGITEM) {
@@ -592,28 +536,36 @@ int OpenShellFolders(HWND hwnd, LPIDA pida)
                         StringFromCLSID(desc.clsid, &strclsid);
                         CoTaskMemFree(strclsid);*/
                         if (IsEqualCLSID(desc.clsid, CLSID_MyComputer)) {
-                            explorer_parameters = FmtString(explorer_open, CLSID_MyComputerName);
+                            folder = CLSID_MyComputerName;
                         }
                         else if (IsEqualCLSID(desc.clsid, CLSID_RecycleBin)) {
-                            explorer_parameters = FmtString(explorer_open, CLSID_RecycleBinName);
+                            folder = CLSID_RecycleBinName;
                         }
                         else if (IsEqualCLSID(desc.clsid, CLSID_MyDocuments)) {
-                            explorer_parameters = FmtString(explorer_open, CLSID_MyDocumentsName);
+                            folder = CLSID_MyDocumentsName;
                         }
                         else if (IsEqualCLSID(desc.clsid, CLSID_UsersFiles)) {
-                            explorer_parameters = FmtString(explorer_open, CLSID_UsersFilesName);
+                            folder = CLSID_UsersFilesName;
                         }
                     } else {
-                        explorer_parameters = FmtString(explorer_open, (LPCTSTR)FileSysShellPath(pidl_abs));
+                        folder = (LPCTSTR)FileSysShellPath(pidl_abs);
+                    }
+                    if (folder.empty()) {   // a virtual folder: its parsing name ("::{...}")
+                        LPWSTR name = NULL;
+                        if (SUCCEEDED(SHGetNameFromIDList(pidl_abs, SIGDN_DESKTOPABSOLUTEPARSING, &name))) {
+                            folder = name;
+                            CoTaskMemFree(name);
+                        }
                     }
                     BOOL seperate_mode = JCFG2_DEF("JS_FILEEXPLORER", "seperate_mode", true).ToBool();
                     if (explorer_path.empty() && seperate_mode) {
                         explorer_path = JVAR("JVAR_MODULEPATH").ToString() + TEXT("\\") + JVAR("JVAR_MODULENAME").ToString();
                     }
                     if (!explorer_path.empty()) {
+                        String explorer_parameters = ExpandOpenArguments(explorer_open, folder, true, third_party);
                         launch_file(g_Globals._hwndDesktop, explorer_path.c_str(), SW_SHOWNORMAL, explorer_parameters.c_str());
                     } else {
-                        FileExplorerWindow::Create(hwnd, explorer_parameters);
+                        FileExplorerWindow::Create(hwnd, folder);
                         if (i > 1) Sleep(mutil_open_interval);
                     }
                     ++cnt;

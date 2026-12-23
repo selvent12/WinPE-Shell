@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -75,6 +76,8 @@ protected:
     QuickLaunchMap  _entries;
     int             _btn_dist;
     int             _size;
+    std::vector<HBITMAP> _old_bitmaps;  ///< of replaced buttons: the toolbar may still refer to them
+    int             _busy;      ///< a menu or a start that uses an Entry is running: no rescan (it deletes the entries)
     FILETIME        _dir_time;  ///< signature of the Quick Launch folder content at the last scan (names, sizes, times)
 
     static DWORD DragOverCb(void *ctx, IDataObject *data, DWORD keys, POINTL pt, bool enter);

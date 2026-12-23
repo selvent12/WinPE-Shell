@@ -26,6 +26,7 @@
 #include "startmenu7.h"
 #include "win11style.h"
 #include "../jconfig/jcfg.h"
+#include "../../common/bootstick.h"
 
 #define SM7_CLASS   TEXT("WinPEShellStartMenu7")
 #define IDC_SM7_SEARCH  0x7E01
@@ -180,16 +181,29 @@ static std::wstring ExtraFolderMarker()
     return m;
 }
 
-static void SyncTaskbarPinsFull(const Node &extra);     // pins (below)
-static std::vector<std::wstring> PinsFiles();
+// The configuration is read on the UI thread only (the JSON tree is not thread safe: the wallpaper / Personalize code
+// writes to it); the worker threads get a copy of the values they need.
+struct PinCfg {
+    std::vector<std::wstring> patterns;     // JS_STARTMENU.pins_file
+    std::wstring marker;                    // JS_STARTMENU.extra_folders_marker
+};
+struct ScanJob {
+    std::vector<std::wstring> folders;      // JS_STARTMENU.extra_folders
+    PinCfg pins;
+};
 
-static DWORD WINAPI ExtraScanThread(LPVOID)
+static void SyncTaskbarPinsFull(const Node &extra, const PinCfg &cfg);     // pins (below)
+static PinCfg ReadPinCfg();
+
+static DWORD WINAPI ExtraScanThread(LPVOID para)
 {
-    UINT oldMode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    ScanJob *job = (ScanJob *)para;
+    DWORD oldMode = 0;                  // of this thread only: SetErrorMode() would change the whole process
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &oldMode);
     Node tree;
     tree.folder = true;
-    std::wstring marker = ExtraFolderMarker();
-    for (const std::wstring &pat : ExtraFolderPatterns()) {
+    const std::wstring &marker = job->pins.marker;
+    for (const std::wstring &pat : job->folders) {
         std::vector<std::wstring> dirs;
         if (pat.size() >= 3 && pat[0] == L'*' && pat[1] == L':' && pat[2] == L'\\') {
             DWORD drives = GetLogicalDrives();
@@ -197,12 +211,11 @@ static DWORD WINAPI ExtraScanThread(LPVOID)
                 if (!(drives & (1u << d)))
                     continue;
                 wchar_t root[4] = {(wchar_t)(L'A' + d), L':', L'\\', 0};
-                UINT t = GetDriveTypeW(root);
-                if (t != DRIVE_FIXED && t != DRIVE_REMOVABLE && t != DRIVE_RAMDISK)
-                    continue;
-                if (!marker.empty() && GetFileAttributesW((std::wstring(root) + marker).c_str()) == INVALID_FILE_ATTRIBUTES)
+                if (!StickOrSystemDrive(root[0], marker.c_str()))
                     continue;                           // not the boot stick
-                dirs.push_back(std::wstring(root, 2) + pat.substr(2));
+                std::wstring dir = std::wstring(root, 2) + pat.substr(2);
+                if (StickPathPlain(dir.c_str()))        // no junction to another place
+                    dirs.push_back(dir);
             }
         } else
             dirs.push_back(pat);
@@ -212,14 +225,16 @@ static DWORD WINAPI ExtraScanThread(LPVOID)
                 ScanDir(d, tree, true);
         }
     }
-    SyncTaskbarPinsFull(tree);          // taskbar pins may name programs from the extra folders
-    SetErrorMode(oldMode);
+    SyncTaskbarPinsFull(tree, job->pins);   // taskbar pins may name programs from the extra folders
+    delete job;
+    SetThreadErrorMode(oldMode, NULL);
     EnterCriticalSection(&s_extraLock);
     *s_extraTree = tree;
     LeaveCriticalSection(&s_extraLock);
     InterlockedExchange(&s_extraBusy, 0);
-    if (s_extraNotify)
-        PostMessage(s_extraNotify, PM_SM7_EXTRA_DONE, 0, 0);
+    HWND notify = (HWND)InterlockedCompareExchangePointer((PVOID volatile *)&s_extraNotify, NULL, NULL);
+    if (notify)
+        PostMessage(notify, PM_SM7_EXTRA_DONE, 0, 0);
     return 0;
 }
 
@@ -238,13 +253,20 @@ static void StartExtraScan()
 {
     EnsureExtraInit();
     // also without extra folders when a pins file is configured (the scan thread makes the taskbar pins)
-    if ((ExtraFolderPatterns().empty() && PinsFiles().empty()) || InterlockedCompareExchange(&s_extraBusy, 1, 0) != 0)
+    ScanJob *job = new ScanJob;
+    job->folders = ExtraFolderPatterns();
+    job->pins = ReadPinCfg();
+    if ((job->folders.empty() && job->pins.patterns.empty()) || InterlockedCompareExchange(&s_extraBusy, 1, 0) != 0) {
+        delete job;
         return;
-    HANDLE t = CreateThread(NULL, 0, ExtraScanThread, NULL, 0, NULL);
+    }
+    HANDLE t = CreateThread(NULL, 0, ExtraScanThread, job, 0, NULL);
     if (t)
         CloseHandle(t);
-    else
+    else {
+        delete job;
         InterlockedExchange(&s_extraBusy, 0);
+    }
 }
 
 static void MergeExtra(Node &root)
@@ -300,17 +322,22 @@ static Node *FindPath(Node &root, const std::wstring &rel)   // "Tools\Notepad2"
 // Taskbar pins are shortcuts in the quick launch folder, made at shell start and after each change (hidden list
 // file "pins.list" there = the shortcuts made by this code, removed again when unpinned).
 // ---------------------------------------------------------------------------------------------------------------
-static std::vector<std::wstring> PinsFiles()
+static PinCfg ReadPinCfg()
+{
+    PinCfg pc;
+    Value cfg = JCFG2("JS_STARTMENU", "pins_file");
+    if (cfg.GetType() == ArrayVal) {
+        for (size_t i = 0; i < cfg.size(); i++) pc.patterns.push_back(cfg[i].ToString(std::wstring()));
+    } else if (cfg.GetType() == StringVal)
+        pc.patterns.push_back(cfg.ToString(std::wstring()));
+    pc.marker = ExtraFolderMarker();
+    return pc;
+}
+
+static std::vector<std::wstring> PinsFiles(const PinCfg &cfg)
 {
     std::vector<std::wstring> v;
-    Value cfg = JCFG2("JS_STARTMENU", "pins_file");
-    std::vector<std::wstring> pats;
-    if (cfg.GetType() == ArrayVal) {
-        for (size_t i = 0; i < cfg.size(); i++) pats.push_back(cfg[i].ToString(std::wstring()));
-    } else if (cfg.GetType() == StringVal)
-        pats.push_back(cfg.ToString(std::wstring()));
-    std::wstring marker = ExtraFolderMarker();
-    for (std::wstring p : pats) {
+    for (std::wstring p : cfg.patterns) {
         wchar_t buf[MAX_PATH * 2];
         if (p.empty()) continue;
         if (ExpandEnvironmentStringsW(p.c_str(), buf, MAX_PATH * 2) && wcslen(buf) < MAX_PATH) p = buf;
@@ -319,10 +346,9 @@ static std::vector<std::wstring> PinsFiles()
             for (int d = 2; d < 26; d++) {
                 if (!(drives & (1u << d))) continue;
                 wchar_t root[4] = {(wchar_t)(L'A' + d), L':', L'\\', 0};
-                UINT t = GetDriveTypeW(root);
-                if (t != DRIVE_FIXED && t != DRIVE_REMOVABLE) continue;
-                if (!marker.empty() && GetFileAttributesW((std::wstring(root) + marker).c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-                v.push_back(std::wstring(root, 2) + p.substr(2));
+                if (!StickOrSystemDrive(root[0], cfg.marker.c_str())) continue;
+                std::wstring f = std::wstring(root, 2) + p.substr(2);
+                if (StickPathPlain(f.c_str())) v.push_back(f);      // this file is also written: no junction, no link
             }
         } else
             v.push_back(p);
@@ -330,19 +356,19 @@ static std::vector<std::wstring> PinsFiles()
     return v;
 }
 
-static std::wstring PinsFileRead()
+static std::wstring PinsFileRead(const PinCfg &cfg)
 {
-    for (const std::wstring &f : PinsFiles())
+    for (const std::wstring &f : PinsFiles(cfg))
         if (GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES) return f;
     return L"";
 }
 
 // the first candidate that can be written (its folder exists, or is made when the folder above it exists, e.g.
 // <stick>\MyPE\config); a new file there starts as a copy of the pins file read so far (e.g. the image's defaults)
-static std::wstring PinsFileWrite()
+static std::wstring PinsFileWrite(const PinCfg &cfg)
 {
-    std::wstring existing = PinsFileRead();
-    for (const std::wstring &f : PinsFiles()) {
+    std::wstring existing = PinsFileRead(cfg);
+    for (const std::wstring &f : PinsFiles(cfg)) {
         size_t bs = f.rfind(L'\\');
         if (bs == std::wstring::npos) continue;
         std::wstring dir = f.substr(0, bs);
@@ -362,10 +388,10 @@ static std::wstring PinsFileWrite()
     return L"";
 }
 
-static std::vector<std::wstring> PinsRead(const wchar_t *section)
+static std::vector<std::wstring> PinsRead(const wchar_t *section, const PinCfg &cfg)
 {
     std::vector<std::wstring> v;
-    std::wstring f = PinsFileRead();
+    std::wstring f = PinsFileRead(cfg);
     if (f.empty()) return v;
     std::vector<wchar_t> buf(32768);
     DWORD n = GetPrivateProfileSectionW(section, buf.data(), (DWORD)buf.size(), f.c_str());
@@ -380,12 +406,17 @@ static std::vector<std::wstring> PinsRead(const wchar_t *section)
     return v;
 }
 
-static bool PinsWrite(const wchar_t *section, const std::vector<std::wstring> &items)
+static bool PinsWrite(const wchar_t *section, const std::vector<std::wstring> &items, const PinCfg &cfg)
 {
-    std::wstring f = PinsFileWrite();
+    std::wstring f = PinsFileWrite(cfg);
     if (f.empty()) { LOG(TEXT("pins: no writable pins_file")); return false; }
     // written to a copy that then replaces the file: a stick pulled out meanwhile leaves the old pins, not half a file
     std::wstring tmp = f + L".tmp";
+    DWORD ta = GetFileAttributesW(tmp.c_str());
+    if (ta != INVALID_FILE_ATTRIBUTES && (ta & FILE_ATTRIBUTE_REPARSE_POINT)) {     // a planted link: remove it, never write through it
+        DeleteFileW(tmp.c_str());
+        if (GetFileAttributesW(tmp.c_str()) != INVALID_FILE_ATTRIBUTES) { LOG(TEXT("pins: the .tmp file is a link - not written")); return false; }
+    }
     if (GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES) {
         if (!CopyFileW(f.c_str(), tmp.c_str(), FALSE)) {
             LOG(FmtString(TEXT("pins: copy to %s failed (%lu)"), tmp.c_str(), GetLastError()));
@@ -412,15 +443,14 @@ static bool PinsWrite(const wchar_t *section, const std::vector<std::wstring> &i
 static bool IsPathPin(const std::wstring &s) { return s.size() > 2 && s[1] == L':' && s.find(L'\\') != std::wstring::npos; }
 
 // "*:\..." of a path pin: the drive with the marker that has the file
-static std::wstring ResolvePinPath(const std::wstring &s)
+static std::wstring ResolvePinPath(const std::wstring &s, const std::wstring &marker)
 {
     if (!(s[0] == L'*' && s[1] == L':')) return s;
-    std::wstring marker = ExtraFolderMarker();
     DWORD drives = GetLogicalDrives();
     for (int d = 2; d < 26; d++) {
         if (!(drives & (1u << d))) continue;
         wchar_t root[4] = {(wchar_t)(L'A' + d), L':', L'\\', 0};
-        if (!marker.empty() && GetFileAttributesW((std::wstring(root) + marker).c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (!StickOrSystemDrive(root[0], marker.c_str())) continue;
         std::wstring p = std::wstring(root, 2) + s.substr(2);
         if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
     }
@@ -438,10 +468,10 @@ static Node *FindByName(Node &n, const std::wstring &name)
 }
 
 // pin entry -> file to start (a .lnk or a program) and its display name
-static bool ResolvePin(Node &root, const std::wstring &pin, std::wstring &file, std::wstring &name)
+static bool ResolvePin(Node &root, const std::wstring &pin, std::wstring &file, std::wstring &name, const std::wstring &marker)
 {
     if (IsPathPin(pin)) {
-        file = ResolvePinPath(pin);
+        file = ResolvePinPath(pin, marker);
         if (file.empty() || GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
         size_t bs = file.rfind(L'\\'), dot = file.rfind(L'.');
         name = file.substr(bs + 1, dot != std::wstring::npos && dot > bs ? dot - bs - 1 : std::wstring::npos);
@@ -477,8 +507,9 @@ static std::vector<std::wstring> ReadMadeList(const std::wstring &list)
     HANDLE h = CreateFileW(list.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) return v;
     DWORD size = GetFileSize(h, NULL), n = 0;
+    if (size >= 1024 * 1024) { CloseHandle(h); return v; }      // also INVALID_FILE_SIZE: before the buffer is made
     std::vector<wchar_t> buf(size / sizeof(wchar_t) + 1, 0);
-    if (size < 1024 * 1024 && ReadFile(h, buf.data(), size, &n, NULL)) {
+    if (ReadFile(h, buf.data(), size, &n, NULL)) {
         std::wstring all(buf.data(), n / sizeof(wchar_t)), line;
         if (!all.empty() && all[0] == 0xFEFF) all.erase(0, 1);
         for (wchar_t c : all + L"\n") {
@@ -508,15 +539,15 @@ static void WriteMadeList(const std::wstring &list, const std::vector<std::wstri
 
 static SRWLOCK s_pinsLock = SRWLOCK_INIT;      // shell start, Start menu opening and "Pin to" may sync at once
 
-static void SyncTaskbarPinsLocked(Node &root);
-static void SyncTaskbarPins(Node &root)
+static void SyncTaskbarPinsLocked(Node &root, const PinCfg &cfg);
+static void SyncTaskbarPins(Node &root, const PinCfg &cfg)
 {
     AcquireSRWLockExclusive(&s_pinsLock);
-    SyncTaskbarPinsLocked(root);
+    SyncTaskbarPinsLocked(root, cfg);
     ReleaseSRWLockExclusive(&s_pinsLock);
 }
 
-static void SyncTaskbarPinsLocked(Node &root)
+static void SyncTaskbarPinsLocked(Node &root, const PinCfg &cfg)
 {
     wchar_t appdata[MAX_PATH];
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, SHGFP_TYPE_CURRENT, appdata))) return;
@@ -526,9 +557,9 @@ static void SyncTaskbarPinsLocked(Node &root)
     std::vector<std::wstring> old = ReadMadeList(list);     // shortcuts made last time
     std::vector<std::wstring> made;
     HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    for (const std::wstring &pin : PinsRead(L"taskbar")) {
+    for (const std::wstring &pin : PinsRead(L"taskbar", cfg)) {
         std::wstring file, name;
-        if (!ResolvePin(root, pin, file, name)) { LOG(FmtString(TEXT("pins: taskbar \"%s\" not found (yet)"), pin.c_str())); continue; }
+        if (!ResolvePin(root, pin, file, name, cfg.marker)) { LOG(FmtString(TEXT("pins: taskbar \"%s\" not found (yet)"), pin.c_str())); continue; }
         if (std::find_if(made.begin(), made.end(), [&](const std::wstring &m) { return !_wcsicmp(m.c_str(), (name + L".lnk").c_str()); }) != made.end())
             continue;           // two entries for the same program ("Name" and "Folder\Name"): one shortcut
         std::wstring dst = ql + L"\\" + name + L".lnk";
@@ -561,7 +592,7 @@ static void SyncTaskbarPinsLocked(Node &root)
 }
 
 // full program tree (Start menu folders + extra folders) for the sync at shell start (background scan thread)
-static void SyncTaskbarPinsFull(const Node &extra)
+static void SyncTaskbarPinsFull(const Node &extra, const PinCfg &cfg)
 {
     Node full;
     full.folder = true;
@@ -569,14 +600,16 @@ static void SyncTaskbarPinsFull(const Node &extra)
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_COMMON_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, path))) ScanDir(path, full);
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, path))) ScanDir(path, full);
     MergeTree(full, extra);
-    SyncTaskbarPins(full);
+    SyncTaskbarPins(full, cfg);
 }
+
+struct SyncJob { Node tree; PinCfg cfg; };
 
 static DWORD WINAPI SyncPinsThread(LPVOID p)    // after a change in the Start menu: on a copy of its tree
 {
-    Node *tree = (Node *)p;
-    SyncTaskbarPins(*tree);
-    delete tree;
+    SyncJob *job = (SyncJob *)p;
+    SyncTaskbarPins(job->tree, job->cfg);
+    delete job;
     return 0;
 }
 
@@ -709,7 +742,7 @@ void StartMenu7::LoadConfig()
     _title = JStr(cfg, TEXT("title"));
 
     _right.clear();
-    bool norun = JCFG2_DEF("JS_STARTMENU", "norun", false).ToBool();
+    bool norun = WpsNoRun();
     if (cfg.GetType() == ObjectVal && cfg.HasKey(TEXT("right")) && cfg[TEXT("right")].GetType() == ArrayVal) {
         const Value &arr = cfg[TEXT("right")];
         for (size_t i = 0; i < arr.size(); i++) {
@@ -772,11 +805,12 @@ void StartMenu7::AddFilePins()
 {
     _pinNodes.clear();
     _pinKeys.clear();
-    for (const std::wstring &pin : PinsRead(L"start")) {
+    PinCfg cfg = ReadPinCfg();
+    for (const std::wstring &pin : PinsRead(L"start", cfg)) {
         Node *n = NULL;
         if (IsPathPin(pin)) {
             std::wstring file, name;
-            if (!ResolvePin(_root, pin, file, name))
+            if (!ResolvePin(_root, pin, file, name, cfg.marker))
                 continue;
             Node pn;
             pn.name = name;
@@ -799,11 +833,13 @@ void StartMenu7::ShowPinMenu(int row, POINT pt)
 {
     if (row < 0 || row >= (int)_rows.size() || _rows[row].kind != R_ITEM || !_rows[row].node || _rows[row].node->folder)
         return;
-    if (PinsFiles().empty()) {      // no pins file configured (PinsFileWrite would already make folders)
+    PinCfg cfg = ReadPinCfg();
+    if (PinsFiles(cfg).empty()) {   // no pins file configured (PinsFileWrite would already make folders)
         LOG(TEXT("pins: no JS_STARTMENU.pins_file - no pin menu"));
         return;
     }
-    Node *n = _rows[row].node;
+    Node *n = _rows[row].node;      // not after the menu: a finished background scan rebuilds the tree meanwhile
+    const std::wstring nodeName = n->name;
     std::wstring key;
     for (auto &k : _pinKeys)
         if (k.first == n) key = k.second;
@@ -812,10 +848,10 @@ void StartMenu7::ShowPinMenu(int row, POINT pt)
             return;
         key = n->paths[0];
     }
-    std::vector<std::wstring> start = PinsRead(L"start"), task = PinsRead(L"taskbar");
+    std::vector<std::wstring> start = PinsRead(L"start", cfg), task = PinsRead(L"taskbar", cfg);
     auto find = [&](std::vector<std::wstring> &v) {
         return std::find_if(v.begin(), v.end(), [&](const std::wstring &s) {   // also a bare name written by hand
-            return !_wcsicmp(s.c_str(), key.c_str()) || (s.find(L'\\') == std::wstring::npos && !_wcsicmp(s.c_str(), n->name.c_str()));
+            return !_wcsicmp(s.c_str(), key.c_str()) || (s.find(L'\\') == std::wstring::npos && !_wcsicmp(s.c_str(), nodeName.c_str()));
         });
     };
     bool inStart = find(start) != start.end(), inTask = find(task) != task.end();
@@ -826,18 +862,23 @@ void StartMenu7::ShowPinMenu(int row, POINT pt)
     DestroyMenu(m);
     if (cmd == 1) {
         if (inStart) start.erase(find(start)); else start.push_back(key);
-        if (PinsWrite(L"start", start)) {
-            Rescan();
+        if (PinsWrite(L"start", start, cfg)) {
+            Rescan();                   // new nodes: the search results point to the old ones
             _sel = -1;
-            BuildRows();
+            if (_mode == M_SEARCH)
+                OnSearchChanged();
+            else
+                BuildRows();
             InvalidateRect(_hwnd, NULL, FALSE);
         }
     } else if (cmd == 2) {
         if (inTask) task.erase(find(task)); else task.push_back(key);
-        if (PinsWrite(L"taskbar", task)) {
-            Node *copy = new Node(_root);
-            HANDLE th = CreateThread(NULL, 0, SyncPinsThread, copy, 0, NULL);
-            if (th) CloseHandle(th); else delete copy;
+        if (PinsWrite(L"taskbar", task, cfg)) {
+            SyncJob *job = new SyncJob;
+            job->tree = _root;
+            job->cfg = cfg;
+            HANDLE th = CreateThread(NULL, 0, SyncPinsThread, job, 0, NULL);
+            if (th) CloseHandle(th); else delete job;
         }
     }
 }
@@ -1109,7 +1150,7 @@ void StartMenu7::DrawLeft(HDC hdc)
         if (rc.bottom < _rcList.top || rc.top > _rcList.bottom) continue;
         if (r.kind == R_EMPTY) {
             SetTextColor(hdc, _clrGray);
-            std::wstring t = _mode == M_SEARCH ? L"No programs found. Enter runs it as a command." : L"(Empty)";
+            std::wstring t = _mode != M_SEARCH ? L"(Empty)" : WpsNoRun() ? L"No programs found." : L"No programs found. Enter runs it as a command.";
             RECT tr = rc; tr.left += DPI_SX(10);
             DrawTextW(hdc, t.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             continue;
@@ -1265,7 +1306,7 @@ void StartMenu7::Activate(int idx)
         return;
     }
     if (idx < 0 || idx >= (int)_rows.size()) {
-        if (_mode == M_SEARCH) {                        // no match: run the typed text (like Run...)
+        if (_mode == M_SEARCH && !WpsNoRun()) {         // no match: run the typed text (like Run..., also off with "norun")
             wchar_t text[1024];
             GetWindowTextW(_edit, text, 1024);
             std::wstring t = text, file, params;
@@ -1281,7 +1322,15 @@ void StartMenu7::Activate(int idx)
                 if (q != std::wstring::npos && q + 1 < t.size())
                     params = t.substr(t.find_first_not_of(L' ', q + 1) == std::wstring::npos ? t.size() : t.find_first_not_of(L' ', q + 1));
             } else {
-                size_t sp = t.find(L' ');
+                // the longest beginning that is a file ("X:\Program Files\App\app.exe /x"): cutting at the first
+                // blank would start X:\Program.exe
+                size_t sp = t.rfind(L' ');
+                while (sp != std::wstring::npos && sp > 0) {
+                    DWORD a = GetFileAttributesW(t.substr(0, sp).c_str());
+                    if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) break;
+                    sp = t.rfind(L' ', sp - 1);
+                }
+                if (sp == std::wstring::npos || !sp) sp = t.find(L' ');
                 file = t.substr(0, sp);
                 size_t p = t.find_first_not_of(L' ', sp);
                 if (p != std::wstring::npos)
@@ -1380,19 +1429,23 @@ bool StartMenu7::OnKey(UINT vk)
     case VK_UP: {
         int maxIdx = _mode == M_SEARCH ? last - 1 : last;
         int i = _sel;
-        do {
+        // one turn at most: a search without a result has no row that can be selected
+        for (int step = 0; step <= maxIdx; step++) {
             i += vk == VK_DOWN ? 1 : -1;
             if (i < 0) i = maxIdx;
             if (i > maxIdx) i = 0;
-        } while (i < last && _rows[i].kind != R_ITEM && i != _sel);
-        _sel = i;
+            if (i == last || _rows[i].kind == R_ITEM) {
+                _sel = i;
+                break;
+            }
+        }
         EnsureVisible(_sel);
         InvalidateRect(_hwnd, NULL, FALSE);
         return true;
     }
     case VK_RIGHT:
     case VK_LEFT:
-        if (_mode == M_ALL && _sel >= 0 && _sel < last && _rows[_sel].node->folder) {
+        if (_mode == M_ALL && _sel >= 0 && _sel < last && _rows[_sel].node && _rows[_sel].node->folder) {
             bool want = vk == VK_RIGHT;
             if (_rows[_sel].node->expanded != want) Activate(_sel);
             return true;
@@ -1421,7 +1474,7 @@ void StartMenu7::Toggle(HWND hwndStartButton)
     if (GetTickCount() - _hiddenAt < 250)               // this click on Start is what closed us (deactivation)
         return;
     _startBtn = hwndStartButton;
-    s_extraNotify = _hwnd;
+    InterlockedExchangePointer((PVOID volatile *)&s_extraNotify, _hwnd);
     StartExtraScan();                   // result arrives as PM_SM7_EXTRA_DONE
     LoadConfig();
     Rescan();
@@ -1476,6 +1529,13 @@ LRESULT StartMenu7::Proc(UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_NCDESTROY: {
+        HWND hwnd = _hwnd;
+        InterlockedExchangePointer((PVOID volatile *)&s_extraNotify, NULL);
+        _hwnd = _edit = NULL;
+        return DefWindowProc(hwnd, msg, wp, lp);
+    }
 
     case PM_SM7_EXTRA_DONE:             // background scan of extra_folders finished
         if (Visible() && _mode != M_ALL) {   // All Programs: keep the expanded folders, applied on next open

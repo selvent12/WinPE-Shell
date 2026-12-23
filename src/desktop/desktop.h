@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004 Martin Fuchs
  *
@@ -57,6 +58,10 @@ extern bool g_restart_requested;
 // configured commands: a program + parameters or a URI (desktop menu, JS_HOTKEY.printscreen, JS_TASKBAR.clock_command)
 bool WpsRunCommand(HWND hwnd, const string_t &cmd, const string_t &params, const TCHAR *dir, const string_t &what);
 bool WpsRunConfigured(HWND hwnd, const TCHAR *section, const TCHAR *key);
+// exact entry of a "a;b;c" list (names of windows to ignore); never for an empty name
+bool WpsListHasToken(const String &list, LPCTSTR name);
+// JS_STARTMENU.norun or the NoRun policy: no Run dialog, no commands typed in the Start menu search
+bool WpsNoRun();
 #define IDHK_PRINTSCREEN       5                // JS_HOTKEY.printscreen { "command", "parameters" }
 #define ID_TIMER_RES_RESTART   0x7F10           // resolution changed -> shell restart (JS_DESKTOP.restart_on_resolution_change)
 

@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -32,7 +33,7 @@
 #include <ShObjIdl.h>
 
 
-#ifdef _MS_VER
+#ifdef _MSC_VER
 #pragma comment(lib, "shell32") // link to shell32.dll
 #endif
 
@@ -201,16 +202,13 @@ ShellFolder::ShellFolder()
 
     CHECKERROR(SHGetDesktopFolder(&desktop));
 
-    super::Attach(desktop);
-    desktop->AddRef();
+    super::Attach(desktop);     // takes over the reference
 }
 
 ShellFolder::ShellFolder(IShellFolder *p)
-    :  super(p)
+    :  super(p)     // adds its own reference
 {
     CONTEXT("ShellFolder::ShellFolder(IShellFolder*)");
-
-    p->AddRef();
 }
 
 ShellFolder::ShellFolder(IShellFolder *parent, LPCITEMIDLIST pidl)
@@ -222,13 +220,15 @@ ShellFolder::ShellFolder(IShellFolder *parent, LPCITEMIDLIST pidl)
     if (!pidl)
         CHECKERROR(E_INVALIDARG);
 
+    // BindToObject returns a reference that belongs to us; the parent is only borrowed
     if (pidl && pidl->mkid.cb)
         CHECKERROR(parent->BindToObject(pidl, 0, IID_IShellFolder, (LPVOID *)&ptr));
-    else
+    else {
         ptr = parent;
+        ptr->AddRef();
+    }
 
     super::Attach(ptr);
-    ptr->AddRef();
 }
 
 ShellFolder::ShellFolder(LPCITEMIDLIST pidl)
@@ -240,11 +240,12 @@ ShellFolder::ShellFolder(LPCITEMIDLIST pidl)
 
     if (pidl && pidl->mkid.cb)
         CHECKERROR(parent->BindToObject(pidl, 0, IID_IShellFolder, (LPVOID *)&ptr));
-    else
+    else {
         ptr = parent;
+        ptr->AddRef();
+    }
 
     super::Attach(ptr);
-    ptr->AddRef();
 }
 
 void ShellFolder::attach(IShellFolder *parent, LPCITEMIDLIST pidl)
@@ -255,11 +256,12 @@ void ShellFolder::attach(IShellFolder *parent, LPCITEMIDLIST pidl)
 
     if (pidl && pidl->mkid.cb)
         CHECKERROR(parent->BindToObject(pidl, 0, IID_IShellFolder, (LPVOID *)&ptr));
-    else
+    else {
         ptr = parent;
+        ptr->AddRef();
+    }
 
     super::Attach(ptr);
-    ptr->AddRef();
 }
 
 #else // _com_ptr not available -> use SIfacePtr
@@ -530,12 +532,12 @@ IContextMenu *CtxMenuInterfaces::query_interfaces(IContextMenu *pcm1)
 HRESULT ShellFolderContextMenu(IShellFolder *shell_folder, HWND hwndParent, int cidl,
                                LPCITEMIDLIST *apidl, int x, int y, CtxMenuInterfaces &cm_ifs, IShellView *psv)
 {
-    IContextMenu *pcm;
+    IContextMenu *pcm = NULL;
 
     HRESULT hr = shell_folder->GetUIObjectOf(hwndParent, cidl, apidl, IID_IContextMenu, NULL, (LPVOID *)&pcm);
     //  HRESULT hr = CDefFolderMenu_Create2(dir?dir->_pidl:DesktopFolder(), hwndParent, 1, &pidl, shell_folder, NULL, 0, NULL, &pcm);
 
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && pcm) {
         pcm = cm_ifs.query_interfaces(pcm);
 
         HMENU hmenu = CreatePopupMenu();
@@ -553,7 +555,9 @@ HRESULT ShellFolderContextMenu(IShellFolder *shell_folder, HWND hwndParent, int 
 
                 if (idCmd) {
                     WCHAR namebuffer[MAX_PATH + 1] = {0};
-                    pcm->GetCommandString(idCmd, GCS_VERBW, NULL, (char *)namebuffer, MAX_PATH);
+                    // some extensions return no string, or one without a terminator: the last character stays 0
+                    if (FAILED(pcm->GetCommandString(idCmd - FCIDM_SHVIEWFIRST, GCS_VERBW, NULL, (char *)namebuffer, MAX_PATH)))
+                        namebuffer[0] = 0;
                     //GetMenuString(hmenu, idCmd, namebuffer, MAX_PATH, MF_BYCOMMAND);
                     if (_wcsicmp(namebuffer, L"rename") == 0) {
                         if (psv) {
@@ -561,28 +565,32 @@ HRESULT ShellFolderContextMenu(IShellFolder *shell_folder, HWND hwndParent, int 
                             hr = psv->QueryInterface(IID_IFolderView2, (void**)&pfv2);
                             if (SUCCEEDED(hr)) {
                                 pfv2->DoRename();
+                                pfv2->Release();
                             }
                         }
                     } else {
-                        CMINVOKECOMMANDINFO cmi = { 0 };
-                        cmi.cbSize = sizeof(CMINVOKECOMMANDINFO);
+                        // the EX structure: CMIC_MASK_UNICODE and CMIC_MASK_PTINVOKE refer to its fields
+                        CMINVOKECOMMANDINFOEX cmi = { 0 };
+                        cmi.cbSize = sizeof(CMINVOKECOMMANDINFOEX);
                         cmi.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
                         if (GetKeyState(VK_CONTROL) < 0) cmi.fMask |= CMIC_MASK_CONTROL_DOWN;
                         if (GetKeyState(VK_SHIFT) < 0) cmi.fMask |= CMIC_MASK_SHIFT_DOWN;
                         cmi.hwnd = hwndParent;
                         cmi.lpVerb = (LPCSTR)(INT_PTR)(idCmd - FCIDM_SHVIEWFIRST);
+                        cmi.lpVerbW = (LPCWSTR)(INT_PTR)(idCmd - FCIDM_SHVIEWFIRST);
+                        cmi.ptInvoke.x = x;
+                        cmi.ptInvoke.y = y;
                         cmi.nShow = SW_SHOWNORMAL;
 
-                        hr = pcm->InvokeCommand(&cmi);
+                        hr = pcm->InvokeCommand((LPCMINVOKECOMMANDINFO)&cmi);
                         if (hr == COPYENGINE_E_USER_CANCELLED) hr = S_OK;
                     }
-                } else {
-                    cm_ifs.reset();
                 }
-                DestroyMenu(hmenu);
             }
+            DestroyMenu(hmenu);
         }
 
+        cm_ifs.reset();     // it has the pointer that is released here
         pcm->Release();
     }
 

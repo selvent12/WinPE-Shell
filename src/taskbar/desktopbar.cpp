@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004 Martin Fuchs
  *
@@ -49,6 +50,10 @@ DesktopBar::DesktopBar(HWND hwnd)
        WM_TASKBARCREATED(RegisterWindowMessage(WINMSG_TASKBARCREATED))
 #endif
 {
+    _hbmQuickLaunchBack = NULL;
+    _startMenuRoot = NULL;
+    SetRectEmpty(&_work_area);
+
     SetWindowIcon(hwnd, IDI_WINXSHELL);
 
     SystemParametersInfo(SPI_GETWORKAREA, 0, &_work_area_org, 0);
@@ -158,7 +163,8 @@ LRESULT DesktopBar::Init(LPCREATESTRUCT pcs)
         String si = JCFG2_DEF("JS_STARTMENU", "start_icon", TEXT("")).ToString();
         if (!si.empty()) {
             TCHAR p[MAX_PATH];
-            ExpandEnvironmentStrings(si.c_str(), p, MAX_PATH);
+            DWORD len = ExpandEnvironmentStrings(si.c_str(), p, MAX_PATH);
+            if (!len || len > MAX_PATH) p[0] = '\0';
             int sz = W11_Enabled() ? max((int)DPI_SX(14), (int)TASKBAR_ICON_SIZE - DPI_SX(4)) : TASKBAR_ICON_SIZE;
             customStart = (HICON)LoadImage(NULL, p, IMAGE_ICON, sz, sz, LR_LOADFROMFILE);
             if (!customStart) LOG(FmtString(TEXT("start_icon %s: not loaded (err %lu) - default logo"), p, GetLastError()));
@@ -227,7 +233,7 @@ LRESULT DesktopBar::Init(LPCREATESTRUCT pcs)
         }
         TCHAR QuickLaunchBand[] = TEXT("Quicklaunch");
         rbBand.lpText = QuickLaunchBand;
-        rbBand.cch = sizeof(QuickLaunchBand);
+        rbBand.cch = _countof(QuickLaunchBand);
         rbBand.hwndChild = _hwndQuickLaunch;
         rbBand.cx = 100;
         rbBand.cxMinChild = 100;
@@ -237,7 +243,7 @@ LRESULT DesktopBar::Init(LPCREATESTRUCT pcs)
 
         TCHAR TaskbarBand[] = TEXT("Taskbar");
         rbBand.lpText = TaskbarBand;
-        rbBand.cch = sizeof(TaskbarBand);
+        rbBand.cch = _countof(TaskbarBand);
         rbBand.hwndChild = _hwndTaskBar;
         rbBand.cx = 200;    //pcs->cx-_taskbar_pos-quicklaunch_width-(notifyarea_width+1);
         rbBand.cxMinChild = 50;
@@ -294,6 +300,13 @@ void StartButton::DrawItem(LPDRAWITEMSTRUCT dis)
 
 extern int VK_WIN_HOOK();
 
+// the mouse is only handed on to windows of the shell (the start menu), not to whatever program lies under the cursor
+static bool IsOwnWindow(HWND hwnd)
+{
+    DWORD pid = 0;
+    return hwnd && GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId();
+}
+
 LRESULT StartButton::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
 {
     switch (nmsg) {
@@ -329,7 +342,7 @@ LRESULT StartButton::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
             ClientToScreen(_hwnd, &pt);
             HWND hwnd = WindowFromPoint(pt);
 
-            if (hwnd && hwnd != _hwnd) {
+            if (hwnd != _hwnd && IsOwnWindow(hwnd)) {
                 ScreenToClient(hwnd, &pt);
                 SendMessage(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y));
             }
@@ -345,7 +358,7 @@ LRESULT StartButton::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
             ClientToScreen(_hwnd, &pt);
             HWND hwnd = WindowFromPoint(pt);
 
-            if (hwnd && hwnd != _hwnd) {
+            if (hwnd != _hwnd && IsOwnWindow(hwnd)) {
                 ScreenToClient(hwnd, &pt);
                 PostMessage(hwnd, WM_LBUTTONDOWN, 0, MAKELPARAM(pt.x, pt.y));
                 PostMessage(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
@@ -412,12 +425,12 @@ static BOOL IsIgnoredWindow(HWND hwnd)
     String strWindow;
     if (!GetWindowText(hwnd, title_buffer, BUFFER_LEN))
         title_buffer[0] = '\0';
-    if (!ignore_window_titles.empty() && ignore_window_titles.find(title_buffer) != String::npos) {
+    if (WpsListHasToken(ignore_window_titles, title_buffer)) {
         return TRUE;
     }
     if (!GetClassName(hwnd, class_buffer, BUFFER_LEN))
         class_buffer[0] = '\0';
-    if (!ignore_window_classes.empty() && ignore_window_classes.find(class_buffer) != String::npos) {
+    if (WpsListHasToken(ignore_window_classes, class_buffer)) {
         return TRUE;
     }
     strWindow.printf(TEXT("[%s;%s]"), title_buffer, class_buffer);
@@ -561,9 +574,12 @@ LRESULT DesktopBar::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
         return ProcessCopyData((COPYDATASTRUCT *)lparam);
 
     case WM_CONTEXTMENU: {
-        POINTS p;
-        p.x = LOWORD(lparam);
-        p.y = HIWORD(lparam);
+        POINTS p = MAKEPOINTS(lparam);      // screen coordinates; (-1, -1) = opened with the keyboard
+        if (p.x == -1 && p.y == -1) {
+            WindowRect rc(_hwnd);
+            p.x = (SHORT)rc.left;
+            p.y = (SHORT)rc.top;
+        }
         PopupMenu menu(IDM_DESKTOPBAR);
         SetMenuDefaultItem(menu, 0, MF_BYPOSITION);
         if (GetKeyState(VK_SHIFT) < 0) {
@@ -571,7 +587,7 @@ LRESULT DesktopBar::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
             menu.Append(ID_ABOUT_EXPLORER, ResString(IDS_ABOUT_EXPLORER));
             menu.Append(FCIDM_SHVIEWLAST - 1, ResString(IDS_TERMINATE));
         }
-        menu.TrackPopupMenu(_hwnd, p);
+        menu.PopupContextMenu(_hwnd, p);
         break;
     }
 
@@ -683,25 +699,26 @@ void DesktopBar::Resize(int cx, int cy)
         } else
             tasks_w = right - left - start_span - quicklaunch_width;
         tasks_w = max(0, tasks_w);
-        DeferWindowPos(hdwp, _hwndStartButton, 0, left, 1, start_w, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, _hwndStartButton, 0, left, 1, start_w, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
         if (_hwndQuickLaunch)
-            DeferWindowPos(hdwp, _hwndQuickLaunch, 0, left + start_span, 1, quicklaunch_width, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, _hwndQuickLaunch, 0, left + start_span, 1, quicklaunch_width, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
         if (_hwndTaskBar)
-            DeferWindowPos(hdwp, _hwndTaskBar, 0, left + start_span + quicklaunch_width, 1, tasks_w, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, _hwndTaskBar, 0, left + start_span + quicklaunch_width, 1, tasks_w, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
     } else if (_hwndrebar)
-        DeferWindowPos(hdwp, _hwndrebar, 0, _taskbar_pos, 1, cx - _taskbar_pos - (notifyarea_width + 1), cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, _hwndrebar, 0, _taskbar_pos, 1, cx - _taskbar_pos - (notifyarea_width + 1), cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
     else {
         if (_hwndQuickLaunch)
-            DeferWindowPos(hdwp, _hwndQuickLaunch, 0, _taskbar_pos, 1, quicklaunch_width, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, _hwndQuickLaunch, 0, _taskbar_pos, 1, quicklaunch_width, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
 
         if (_hwndTaskBar)
-            DeferWindowPos(hdwp, _hwndTaskBar, 0, _taskbar_pos + quicklaunch_width, 1, cx - _taskbar_pos - quicklaunch_width - (notifyarea_width + 1), cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+            hdwp = DeferWindowPos(hdwp, _hwndTaskBar, 0, _taskbar_pos + quicklaunch_width, 1, cx - _taskbar_pos - quicklaunch_width - (notifyarea_width + 1), cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     if (_hwndNotify)
-        DeferWindowPos(hdwp, _hwndNotify, 0, cx - (notifyarea_width + 3), 1, notifyarea_width, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, _hwndNotify, 0, cx - (notifyarea_width + 3), 1, notifyarea_width, cy - 2, SWP_NOZORDER | SWP_NOACTIVATE);
 
-    EndDeferWindowPos(hdwp);
+    if (hdwp)
+        EndDeferWindowPos(hdwp);
 
     WindowRect rect(_hwnd);
     RECT work_area = {0, 0, GetSystemMetrics(SM_CXSCREEN), rect.top};
@@ -815,6 +832,8 @@ static LRESULT IconIdentifierEvent(COPYDATASTRUCT *pcds)
     GetCursorPos(&cursorPos);
 
     TrayNotifyCDS *ptr = (TrayNotifyCDS *)pcds->lpData;
+    if (!ptr || pcds->cbData < offsetof(TrayNotifyCDS, nicon_data))
+        return 0;
     switch (ptr->notify_code)
     {
     case 2:
@@ -883,7 +902,7 @@ static LRESULT HandleAppBarMessage(PSHELLAPPBARDATA psad)
         if (pabd) {
             GetWindowRect(g_Globals._hwndDesktopBar, &(pabd->rc));
             pabd->uEdge = ABE_BOTTOM;
-            SHUnlockShared(psad);
+            SHUnlockShared(pabd);
             lResult = 1;
         }
         break;
@@ -896,6 +915,9 @@ static LRESULT HandleAppBarMessage(PSHELLAPPBARDATA psad)
 static LRESULT ProcessAppBarMessage(COPYDATASTRUCT *pcds)
 {
     LRESULT lResult = 0;
+
+    if (!pcds->lpData)
+        return 0;
 
     switch (pcds->cbData) {
     case sizeof(APPBARMSGDATA_WIN10) : {
@@ -924,11 +946,18 @@ static LRESULT ProcessAppBarMessage(COPYDATASTRUCT *pcds)
 
 LRESULT DesktopBar::ProcessCopyData(COPYDATASTRUCT *pcds)
 {
+    if (!pcds)
+        return FALSE;
+
     // Is this a tray notification message?
     if (pcds->dwData == SH_APPBAR_DATA) {
         return ProcessAppBarMessage(pcds);
     } else if (pcds->dwData == SH_TRAY_DATA) {
+        // any program can send this message: the structure must lie completely in the data that was sent
         TrayNotifyCDS *ptr = (TrayNotifyCDS *)pcds->lpData;
+        const size_t head = offsetof(TrayNotifyCDS, nicon_data);
+        if (!ptr || pcds->cbData < head + sizeof(DWORD) || ptr->nicon_data.cbSize > pcds->cbData - head)
+            return FALSE;
         NotifyArea *notify_area = GET_WINDOW(NotifyArea, _hwndNotify);
         if (notify_area)
             return notify_area->ProcessTrayNotification(ptr->notify_code, &ptr->nicon_data);
