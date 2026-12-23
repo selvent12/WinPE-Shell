@@ -117,8 +117,9 @@ applying). "Keep these settings on the boot stick" stores them in `<stick>\MyPE\
 MAC address); `net on` applies them again. Command line:
 `net ip <index|MAC|name> show|dhcp|static <ip>/<prefix>[,...] [gw=<gw>[:metric]] [dns=a,b|auto] [metric=auto|N] [suffix=x] [/save] [/quiet]`
 (rc 2 usage, 5 adapter not found, 8 invalid, 4 busy, 9 not applied, 10 address conflict).
+`net on` starts the firewall before the adapters; if it cannot be started, the exit code is 11 and a warning is shown.
 
-**Settings kept on the boot stick** (the fixed or removable drive with `MyPE\mype-stick`), each window has a "Keep
+**Settings kept on the boot stick** (see "Boot stick" in section 4), each window has a "Keep
 these settings on the boot stick" box: `MyPE\config\network.ini`, `touchpad.ini`, `datetime.ini`, `personalize.ini`,
 and the picture as `MyPE\config\wallpaper.jpg` / `.bmp`.
 
@@ -174,7 +175,7 @@ Releases: a tag `v*` runs `.github/workflows/release.yml`, which builds the same
 ```json
 {
   "JS_FILEEXPLORER": { "3rd_filename": "X:\\Program Files\\Explorer++\\Explorer++.exe",
-                       "3rd_open_arguments": "\"%s\"", "hook_GetShellWindow": false },
+                       "3rd_open_arguments": "\"%s\"" },
   "JS_DESKTOP": { "bkcolor": [30, 34, 48], "wallpaperstyle": 0,
                   "wallpaper": [ "*:\\MyPE\\config\\wallpaper.jpg", "X:\\MyPE\\wallpaper.jpg" ],
                   "menu": { "display":  { "command": "X:\\Tools\\WinPE-ShellUI.exe", "parameters": "open display" },
@@ -194,9 +195,17 @@ Releases: a tag `v*` runs `.github/workflows/release.yml`, which builds the same
   }
 }
 ```
-- `JS_FILEEXPLORER.3rd_filename`: program for folder windows (`%s` = folder); `hook_GetShellWindow: false` recommended.
+- **Boot stick** (`*:\` paths, settings kept on the stick, `Set-DisplayLayout.ps1`): what is read from it runs with the
+  rights of the shell (SYSTEM), so a drive counts as the boot stick only when it has the marker file
+  (`MyPE\mype-stick`) **and** is removable, on an external bus (USB, SD, MMC, FireWire) or the drive WinPE was started
+  from (`PEBootRamdiskSourceDrive`). Files reached through a junction or symbolic link are ignored. An internal disk
+  with the same file is not accepted. An empty marker (`""`) drops only the marker file, not the rule about the drive.
+  Test VMs with the files on a virtual hard disk: `WPS_STICK_ALLOW_FIXED=1` in `[env]` of `startup.ini`.
+- `JS_FILEEXPLORER.3rd_filename`: program for folder windows; `3rd_open_arguments`: its arguments, `%s` = folder (put
+  into quotes when needed), `%%` = a percent sign. Folders opened from the desktop use `JS_DESKTOP.3rd_open_arguments`
+  if it is set, otherwise the same arguments. `hook_GetShellWindow` no longer exists (ignored).
 - `JS_DESKTOP.wallpaper`: one BMP/JPG path, or a list of candidates - the first existing file wins. `*:\` = that file
-  on every fixed / removable drive that contains `wallpaper_marker` (default: `JS_STARTMENU.extra_folders_marker`), so
+  on the boot stick, with the marker `wallpaper_marker` (default: `JS_STARTMENU.extra_folders_marker`), so
   a picture on the boot stick replaces the default without a new image; the internal disk is never used.
   `wallpaperstyle`: 0 = stretched to the screen. `winpe\New-Wallpaper.ps1` draws a default (`-Style hills`: sky,
   clouds, green hills; `-Style dark`), own drawing, no third-party picture.
@@ -229,9 +238,10 @@ Releases: a tag `v*` runs `.github/workflows/release.yml`, which builds the same
   search on top, rounded corners, floating, centered with `align: center`).
   - `win7.pinned`: left column (names as in All Programs, `Folder\\Name`); default = shortcuts directly in Programs.
   - `win7.right`: right column, `{}` = separator; special commands `::explorer`, `::run`, `::restart`, `::shutdown`.
-  - `norestart`, `noshutdown`, `norun` hide entries. Keys: Ctrl+Esc, Esc, arrows, Enter, Left/Right.
-  - `extra_folders`: folders read at run time and merged into Programs (`*:\` = that folder on every fixed or removable
-    drive; scanned on a background thread). Only launchable files (`.lnk .exe .url .msc .bat .cmd`), hidden files
+  - `norestart`, `noshutdown`, `norun` hide entries; `norun` (or the NoRun policy) also turns off Win+R and commands
+    typed into the search box. Keys: Ctrl+Esc, Esc, arrows, Enter, Left/Right.
+  - `extra_folders`: folders read at run time and merged into Programs (`*:\` = that folder on the
+    boot stick; scanned on a background thread). Only launchable files (`.lnk .exe .url .msc .bat .cmd`), hidden files
     skipped. `extra_folders_marker`: a `*:\` pattern only matches drives that contain this file (the boot stick), so the
     internal disk of the PC being examined cannot add Start menu entries.
 
@@ -418,6 +428,13 @@ Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19). Releases:
   an accepted question, no "x" on group buttons, middle click limited to programs on the WinPE drive. Files without a
   program open the Open with dialog (OpenWith.exe Debugger + its COM class served by the utility); icon spacing
   follows an icon size change made in the View menu (the view changes it through `IListView`, without a message).
+- **23** Security and stability review of the whole code: the internal disk of the PC can no longer pass as the boot
+  stick; programs and DLLs started by full path or from System32 only; control flow guard, ASLR and DEP in all three
+  programs; no function hook in shell32 any more; firewall before the network adapters; messages of other programs
+  (tray, app bar, clipboard, settings URIs) checked before use; an invalid `WinPE-Shell.jcfg` falls back to the defaults;
+  programs that do not answer no longer block the taskbar; leaks of icons, bitmaps and shell folders closed; monitors
+  left of the main one in Win+D; "show only on N", scale and layout restored when display changes are reverted; three
+  and more monitors in `Set-DisplayLayout.ps1`; many smaller fixes (see the git history).
 
 ## 7. License and credits
 - Shell (`src/`): GNU LGPL 2.1 or later, as the upstream sources. Descends from the **ReactOS Explorer** (Copyright the
