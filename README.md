@@ -9,7 +9,7 @@ WinPE-Shell is a fork of the shell part of [PExplorer](https://github.com/slorel
 by slorelee), itself based on the ReactOS Explorer. It is built entirely from source with the Microsoft build tools;
 no prebuilt third-party binaries are used.
 
-> Status (v0.1.3): works in our own WinPE build (VMware; real hardware: AMD GPU with two monitors, Realtek Ethernet,
+> Status (v0.1.4; this version was tested in VMware only, the hardware below with v0.1.3 and older): works in our own WinPE build (VMware; real hardware: AMD GPU with two monitors, Realtek Ethernet,
 > laptops with Intel 12th gen and Core Ultra CPUs; Wi-Fi tested in a VM with a USB Wi-Fi adapter). No fixed
 > folder: every program finds its configuration and logs next to its own exe (`<exe dir>\config`, `<exe dir>\logs`).
 
@@ -365,7 +365,7 @@ Not covered: audio, Wi-Fi (see Dependencies) and a working DWM.
 
 ## 6. Changes compared with upstream
 Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19). Releases: **v0.1.0** = 01-16,
-**v0.1.1** = 01-19, **v0.1.2** = 01-21, **v0.1.3** = 01-22 (see [Releases](https://github.com/selvent12/WinPE-Shell/releases)).
+**v0.1.1** = 01-19, **v0.1.2** = 01-21, **v0.1.3** = 01-22, **v0.1.4** = 01-23 (see [Releases](https://github.com/selvent12/WinPE-Shell/releases)).
 - **01-06** VS 2022 (v143) + Windows 11 SDK; no `-install` (no `Winlogon\Shell` write); no `Run`/`RunOnce` processing;
   no `wsock32`; empty / not-ready drives as empty folders; x64 clean (truncation warnings are errors).
 - **07** Desktop context menu (Display settings, System properties, Open command window here, Restart shell, Restart,
@@ -428,7 +428,7 @@ Base: PExplorer branch `WinXShell_shellpart` @ `5f8b886` (2018-08-19). Releases:
   an accepted question, no "x" on group buttons, middle click limited to programs on the WinPE drive. Files without a
   program open the Open with dialog (OpenWith.exe Debugger + its COM class served by the utility); icon spacing
   follows an icon size change made in the View menu (the view changes it through `IListView`, without a message).
-- **23** Security and stability review of the whole code: the internal disk of the PC can no longer pass as the boot
+- **23** Security and stability review of the whole code (v0.1.4): the internal disk of the PC can no longer pass as the boot
   stick; programs and DLLs started by full path or from System32 only; control flow guard, ASLR and DEP in all three
   programs; no function hook in shell32 any more; firewall before the network adapters; messages of other programs
   (tray, app bar, clipboard, settings URIs) checked before use; an invalid `WinPE-Shell.jcfg` falls back to the defaults;
