@@ -71,7 +71,7 @@ static HICON MakeBatIcon(int pct, BOOL ac, int sz)
         else if (plug) c = 0xFFFFFF;
         if (c) bits[y * sz + x] = 0xFF000000 | c;
     }
-    mask = CreateBitmap(sz, sz, 1, 1, NULL);
+    mask = UiIconMask(sz, sz);
     ZeroMemory(&ii, sizeof(ii));
     ii.fIcon = TRUE; ii.hbmColor = color; ii.hbmMask = mask;
     ic = CreateIconIndirect(&ii);
@@ -128,15 +128,17 @@ static const int s_offMin[] = { 2, 5, 10, 15, 30, 60, 0 };
 static void SetScreenOff(int minutes)
 {
     GUID *sch = NULL;
-    DWORD rc = PowerGetActiveScheme(NULL, &sch);
+    DWORD rc = PowerGetActiveScheme(NULL, &sch), dim = 0, act;
     if (rc == ERROR_SUCCESS) {
         rc = PowerWriteDCValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_IDLE, (DWORD)minutes * 60);
-        if (rc == ERROR_SUCCESS) rc = PowerWriteDCValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_DIM, 0);
-        if (rc == ERROR_SUCCESS) rc = PowerWriteACValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_DIM, 0);
-        if (rc == ERROR_SUCCESS) rc = PowerSetActiveScheme(NULL, sch);
+        /* the dimming setting may be missing from the image: the timeout counts without it */
+        dim = PowerWriteDCValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_DIM, 0);
+        if (dim == ERROR_SUCCESS) dim = PowerWriteACValueIndex(NULL, sch, &SUB_VIDEO, &VIDEO_DIM, 0);
+        act = PowerSetActiveScheme(NULL, sch);      /* always: also puts SetDiskOff into effect */
+        if (rc == ERROR_SUCCESS) rc = act;
         LocalFree(sch);
     }
-    Log(L"tray-bat: screen off on battery after %d min (0 = never), no automatic dimming: rc=%lu", minutes, rc);
+    Log(L"tray-bat: screen off on battery after %d min (0 = never): rc=%lu, no automatic dimming: rc=%lu", minutes, rc, dim);
 }
 
 /* hard disks on battery: the image has 30 s (meant as minutes), which parks them all the time. Takes effect with the
@@ -223,6 +225,7 @@ int BatTray(void)
     SYSTEM_POWER_STATUS ps;
     HINSTANCE hi = GetModuleHandleW(NULL);
 
+    ZeroMemory(&ps, sizeof(ps));
     if (!GetSystemPowerStatus(&ps) || (ps.BatteryFlag & 128) || ps.BatteryFlag == 255) {
         Log(L"tray-bat: no system battery (flag %u) - no icon", (unsigned)ps.BatteryFlag);
         return 0;

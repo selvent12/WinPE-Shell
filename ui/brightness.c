@@ -125,10 +125,11 @@ static int WmiProbe(BriTarget *t, int max)
             GetStr(o, L"InstanceName", b->instance, _countof(b->instance));
             wcscpy_s(b->desc, _countof(b->desc), L"Built-in display");
             VariantInit(&v);
-            if (SUCCEEDED(IWbemClassObject_Get(o, L"Level", 0, &v, NULL, NULL)) && (v.vt & VT_ARRAY) && v.parray) {
-                LONG lo = 0, hi = -1, i;
-                SafeArrayGetLBound(v.parray, 1, &lo); SafeArrayGetUBound(v.parray, 1, &hi);
-                for (i = lo; i <= hi && b->nlevels < 101; i++) { BYTE lv = 0; if (SUCCEEDED(SafeArrayGetElement(v.parray, &i, &lv))) b->levels[b->nlevels++] = lv; }
+            if (SUCCEEDED(IWbemClassObject_Get(o, L"Level", 0, &v, NULL, NULL)) && v.vt == (VT_ARRAY | VT_UI1) && v.parray &&
+                SafeArrayGetDim(v.parray) == 1 && SafeArrayGetElemsize(v.parray) == sizeof(BYTE)) {
+                LONG lo = 0, hi = -1, i, k;
+                if (SUCCEEDED(SafeArrayGetLBound(v.parray, 1, &lo)) && SUCCEEDED(SafeArrayGetUBound(v.parray, 1, &hi)) && hi >= lo)
+                    for (k = 0; k < 101 && k <= hi - lo; k++) { BYTE lv = 0; i = lo + k; if (SUCCEEDED(SafeArrayGetElement(v.parray, &i, &lv))) b->levels[b->nlevels++] = lv; }
             }
             VariantClear(&v);
             Log(L"brightness: WMI panel '%s' current=%d levels=%d", b->instance, GetInt(o, L"CurrentBrightness", -1), b->nlevels);
@@ -240,9 +241,8 @@ static BOOL CALLBACK DdcMonitorCb(HMONITOR mon, HDC dc, LPRECT rc, LPARAM lp)
 
 int Bri_Probe(BriTarget *t, int max)
 {
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT hr;     /* COM: initialized once by the calling thread */
     int n = 0;
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) Log(L"brightness: CoInitializeEx hr=0x%08lX", (unsigned long)hr);
     hr = CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE, NULL);
     if (FAILED(hr) && hr != RPC_E_TOO_LATE) Log(L"brightness: CoInitializeSecurity hr=0x%08lX", (unsigned long)hr);
     n = WmiProbe(t, max);

@@ -10,7 +10,8 @@
  * History window: at the mouse, items newest first (text: first lines; picture: thumbnail). Click or Enter = put the
  * item on the clipboard and paste it (Ctrl+V) into the window that had the focus; Delete or the "x" = remove the item;
  * "Clear all". Closes with Esc or when it loses the focus. Log: "agent: ...", "clipboard: ...".
- * Test hooks (WM_COMMAND to the agent window, class WinPE-Shell.Agent): 1 = show history, 2 = log the history.
+ * Test hooks (WM_COMMAND to the agent window, class WinPE-Shell.Agent): 1 = show history, 2 = log the kind and size of
+ * the items (never their text: the log is a plain file).
  */
 #include "shellui.h"
 #include <windowsx.h>
@@ -38,7 +39,8 @@ static struct {
     HWND agent, hist, target;   /* target: the window to paste into */
     ClipItem items[MAXITEMS];
     int n, hot, sel;
-    BOOL hotClose, ignoreNext;
+    BOOL hotClose;
+    DWORD ownSeq;               /* clipboard sequence number of our own paste: not recorded */
     double s;
     HFONT font, smallf;
     int W, H, scroll, contentH;
@@ -62,6 +64,12 @@ static const BYTE *DibBits(const BYTE *dib, SIZE_T cb)
     if (hh > 32768) return NULL;
     switch (h->biBitCount) { case 1: case 4: case 8: case 16: case 24: case 32: break; default: return NULL; }
     if (h->biCompression != BI_RGB && h->biCompression != BI_BITFIELDS) return NULL;
+    if (h->biCompression == BI_BITFIELDS && h->biBitCount != 16 && h->biBitCount != 32) return NULL;
+    if (h->biSize == sizeof(BITMAPV5HEADER)) {      /* colour profile: never one in another file, never outside the data */
+        const BITMAPV5HEADER *v5 = (const BITMAPV5HEADER *)dib;
+        if (v5->bV5CSType == PROFILE_LINKED) return NULL;
+        if (v5->bV5CSType == PROFILE_EMBEDDED && (ULONGLONG)v5->bV5ProfileData + v5->bV5ProfileSize > cb) return NULL;
+    }
     if (h->biClrUsed > 256) return NULL;
     colors = h->biClrUsed ? h->biClrUsed : (h->biBitCount <= 8 ? (1u << h->biBitCount) : 0);
     off = h->biSize + colors * sizeof(RGBQUAD) + (h->biCompression == BI_BITFIELDS && h->biSize == sizeof(BITMAPINFOHEADER) ? 12 : 0);
@@ -73,16 +81,23 @@ static const BYTE *DibBits(const BYTE *dib, SIZE_T cb)
 /* programs (password managers ...) mark secrets: not kept, as in Windows */
 static BOOL ClipboardPrivate(void)
 {
-    static UINT excl, hist;
+    static UINT excl, hist, ignore;
+    if (!ignore) ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");     /* KeePass and older programs */
+    if (ignore && IsClipboardFormatAvailable(ignore)) return TRUE;
     if (!excl) excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
     if (!hist) hist = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
     if (excl && IsClipboardFormatAvailable(excl)) return TRUE;
     if (hist && IsClipboardFormatAvailable(hist)) {
         HANDLE h = GetClipboardData(hist);
-        const DWORD *v = h && GlobalSize(h) >= sizeof(DWORD) ? (const DWORD *)GlobalLock(h) : NULL;
-        BOOL no = v && *v == 0;
-        if (v) GlobalUnlock(h);
-        if (no) return TRUE;
+        SIZE_T cb = h ? GlobalSize(h) : 0;
+        const BYTE *v = cb ? (const BYTE *)GlobalLock(h) : NULL;
+        BOOL yes = FALSE;       /* present but not readable: private */
+        if (v) {
+            SIZE_T i;
+            for (i = 0; i < cb && i < sizeof(DWORD); i++) if (v[i]) yes = TRUE;
+            GlobalUnlock(h);
+        }
+        if (!yes) return TRUE;
     }
     return FALSE;
 }
@@ -126,18 +141,20 @@ static void AddItem(ClipItem *it)
     }
 }
 
+static void HistChanged(void);
+
 static void Record(void)
 {
     ClipItem it;
     ZeroMemory(&it, sizeof(it));
-    if (G.ignoreNext) { G.ignoreNext = FALSE; return; }      /* our own paste from the history */
+    if (G.ownSeq && GetClipboardSequenceNumber() == G.ownSeq) return;      /* our own paste from the history */
     if (!OpenClipboard(G.agent)) return;
     if (ClipboardPrivate()) { CloseClipboard(); Log(L"clipboard: item marked private, not kept"); return; }
     if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         const wchar_t *p = h ? (const wchar_t *)GlobalLock(h) : NULL;
         if (p) {
-            size_t n = wcsnlen(p, MAXTEXT);
+            size_t n = wcsnlen(p, min(GlobalSize(h) / sizeof(wchar_t), (SIZE_T)MAXTEXT));   /* the end mark may be missing */
             if (n) {
                 it.text = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
                 if (it.text) { wmemcpy(it.text, p, n); it.text[n] = 0; }
@@ -158,7 +175,7 @@ static void Record(void)
     if (it.text || it.dib) {
         AddItem(&it);
         Log(L"clipboard: recorded %s (%d items)", it.text ? L"text" : L"picture", G.n);
-        if (G.hist) { InvalidateRect(G.hist, NULL, FALSE); }
+        HistChanged();
     }
 }
 
@@ -166,22 +183,25 @@ static void Record(void)
 static BOOL PutOnClipboard(const ClipItem *it)
 {
     HGLOBAL g = NULL;
+    void *p = NULL;
     UINT fmt = 0;
     if (it->text) {
         size_t cb = (wcslen(it->text) + 1) * sizeof(wchar_t);
         g = GlobalAlloc(GMEM_MOVEABLE, cb);
-        if (g) { memcpy(GlobalLock(g), it->text, cb); GlobalUnlock(g); }
+        p = g ? GlobalLock(g) : NULL;
+        if (p) { memcpy(p, it->text, cb); GlobalUnlock(g); }
         fmt = CF_UNICODETEXT;
     } else if (it->dib) {
         g = GlobalAlloc(GMEM_MOVEABLE, it->cbDib);
-        if (g) { memcpy(GlobalLock(g), it->dib, it->cbDib); GlobalUnlock(g); }
+        p = g ? GlobalLock(g) : NULL;
+        if (p) { memcpy(p, it->dib, it->cbDib); GlobalUnlock(g); }
         fmt = CF_DIB;
     }
-    if (!g || !OpenClipboard(G.agent)) { if (g) GlobalFree(g); return FALSE; }
+    if (!p || !OpenClipboard(G.agent)) { if (g) GlobalFree(g); return FALSE; }
     EmptyClipboard();
-    G.ignoreNext = TRUE;
-    if (!SetClipboardData(fmt, g)) { GlobalFree(g); G.ignoreNext = FALSE; CloseClipboard(); return FALSE; }
+    if (!SetClipboardData(fmt, g)) { GlobalFree(g); CloseClipboard(); return FALSE; }
     CloseClipboard();
+    G.ownSeq = GetClipboardSequenceNumber();
     return TRUE;
 }
 
@@ -233,6 +253,20 @@ static void HistLayout(void)
     SetRect(&G.clearAll, G.W - GS(100), GS(10), G.W - GS(12), GS(38));
 }
 
+/* items added or removed: positions, selection and scroll position stay inside the list */
+static void HistChanged(void)
+{
+    RECT cr;
+    if (!G.hist) return;
+    GetClientRect(G.hist, &cr);
+    HistLayout();
+    G.scroll = max(0, min(G.scroll, G.contentH - cr.bottom));
+    G.sel = max(0, min(G.sel, G.n - 1));
+    if (G.hot >= G.n) G.hot = -1;
+    HistLayout();
+    InvalidateRect(G.hist, NULL, FALSE);
+}
+
 static void HistPaint(HDC wdc)
 {
     RECT cr, r;
@@ -262,7 +296,7 @@ static void HistPaint(HDC wdc)
         r = it->rc; InflateRect(&r, -GS(12), -GS(8)); r.right -= GS(28);
         if (it->text) {
             SetTextColor(dc, RGB(240, 240, 240));
-            DrawTextW(dc, it->text, -1, &r, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | DT_EDITCONTROL);
+            DrawTextW(dc, it->text, (int)wcsnlen(it->text, 512), &r, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | DT_EDITCONTROL);
         } else if (it->thumb) {
             HDC t = CreateCompatibleDC(dc);
             HGDIOBJ ot = SelectObject(t, it->thumb);
@@ -378,8 +412,8 @@ static LRESULT CALLBACK HistProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         BOOL cl;
         int i = HistHit(p, &cl);
-        if (i == -2) { while (G.n) RemoveItem(0); G.sel = 0; G.scroll = 0; InvalidateRect(h, NULL, FALSE); Log(L"clipboard: cleared"); }
-        else if (i >= 0 && cl) { RemoveItem(i); InvalidateRect(h, NULL, FALSE); }
+        if (i == -2) { while (G.n) RemoveItem(0); HistChanged(); Log(L"clipboard: cleared"); }
+        else if (i >= 0 && cl) { RemoveItem(i); HistChanged(); }
         else if (i >= 0) Paste(i);
         return 0;
     }
@@ -397,7 +431,7 @@ static LRESULT CALLBACK HistProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         else if (wp == VK_DOWN && G.sel < G.n - 1) { G.sel++; EnsureVisible(G.sel); InvalidateRect(h, NULL, FALSE); }
         else if (wp == VK_UP && G.sel > 0) { G.sel--; EnsureVisible(G.sel); InvalidateRect(h, NULL, FALSE); }
         else if (wp == VK_RETURN) Paste(G.sel);
-        else if (wp == VK_DELETE && G.n) { RemoveItem(G.sel); if (G.sel >= G.n) G.sel = max(0, G.n - 1); InvalidateRect(h, NULL, FALSE); }
+        else if (wp == VK_DELETE && G.n) { RemoveItem(G.sel); HistChanged(); }
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) PostMessageW(h, WM_CLOSE, 0, 0);
@@ -475,7 +509,8 @@ static LRESULT CALLBACK AgentProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         else if (LOWORD(wp) == 2) {
             int i;
             Log(L"clipboard: %d items", G.n);
-            for (i = 0; i < G.n; i++) Log(L"clipboard: [%d] %s %.60s", i, G.items[i].text ? L"text" : L"picture", G.items[i].text ? G.items[i].text : L"");
+            for (i = 0; i < G.n; i++) Log(L"clipboard: [%d] %s, %llu %s", i, G.items[i].text ? L"text" : L"picture",
+                                          (ULONGLONG)(G.items[i].text ? wcslen(G.items[i].text) : G.items[i].cbDib), G.items[i].text ? L"characters" : L"bytes");
         }
         return 0;
     case WM_CLOSE: return 0;

@@ -131,6 +131,17 @@ static void ReadModes(DcMonitor *mo)
     qsort(mo->modes, (size_t)mo->nmodes, sizeof(DcMode), CmpMode);
 }
 
+/* fixed order (adapter, target): the paths come with the active ones first, so without it "monitor 2" became 1 as soon
+   as it was the only active one, and "Show only on 2" was taken as failed and undone */
+static int CmpMon(const void *a, const void *b)
+{
+    const DcMonitor *x = (const DcMonitor *)a, *y = (const DcMonitor *)b;
+    if (x->adapter.HighPart != y->adapter.HighPart) return x->adapter.HighPart < y->adapter.HighPart ? -1 : 1;
+    if (x->adapter.LowPart != y->adapter.LowPart) return x->adapter.LowPart < y->adapter.LowPart ? -1 : 1;
+    if (x->targetId != y->targetId) return x->targetId < y->targetId ? -1 : 1;
+    return 0;
+}
+
 BOOL Dc_Query(DcState *s)
 {
     UINT32 np, nm, i;
@@ -175,6 +186,7 @@ BOOL Dc_Query(DcState *s)
         }
     }
     free(p); free(m);
+    if (s->n > 1) qsort(s->m, (size_t)s->n, sizeof(s->m[0]), CmpMon);
 
     /* GDI view of the active sources: current mode, orientation, primary, adapter name, mode list */
     for (k = 0; k < s->n; k++) {
@@ -285,12 +297,21 @@ static LONG SetSupplied(const DcState *s, const int *idx, int cnt, BOOL clone)
     return rc;
 }
 
-static BOOL TopoReached(int topo, int only)
+/* only: the monitor for DC_TOPO_ONLY (by adapter and target: the list can have changed), else NULL */
+static BOOL TopoReached(int topo, const DcMonitor *only)
 {
-    DcState now;
-    if (!Dc_Query(&now)) return FALSE;
-    if (topo == DC_TOPO_ONLY) return now.topo == DC_TOPO_ONLY && now.only == only;
-    return now.topo == topo;
+    DcState *now = (DcState *)malloc(sizeof(DcState));
+    BOOL ok = FALSE;
+    if (now && Dc_Query(now)) {
+        ok = now->topo == topo;
+        if (topo == DC_TOPO_ONLY && only) {
+            const DcMonitor *m = &now->m[now->only];
+            ok = now->nactive == 1 && (now->topo == DC_TOPO_ONLY || now->topo == DC_TOPO_SINGLE) &&
+                 m->targetId == only->targetId && SameLuid(m->adapter, only->adapter);
+        }
+    }
+    free(now);
+    return ok;
 }
 
 LONG Dc_SetTopology(const DcState *s, int topo, int only)
@@ -301,17 +322,17 @@ LONG Dc_SetTopology(const DcState *s, int topo, int only)
         UINT32 f = SDC_APPLY | (topo == DC_TOPO_EXTEND ? SDC_TOPOLOGY_EXTEND : SDC_TOPOLOGY_CLONE);
         rc = SetDisplayConfig(0, NULL, 0, NULL, f);
         Log(L"display: SetDisplayConfig(TOPOLOGY_%s) rc=%ld", topo == DC_TOPO_EXTEND ? L"EXTEND" : L"CLONE", rc);
-        if (rc == ERROR_SUCCESS && TopoReached(topo, 0)) return rc;
+        if (rc == ERROR_SUCCESS && TopoReached(topo, NULL)) return rc;
         /* no database entry for this topology (fresh PE) or a driver refusal: explicit paths */
         for (k = 0; k < s->n; k++) idx[cnt++] = k;
         rc = SetSupplied(s, idx, cnt, topo == DC_TOPO_CLONE);
-        if (rc == ERROR_SUCCESS && !TopoReached(topo, 0)) { Log(L"display: topology %s not reached after supplied config", Dc_TopoName(topo)); rc = ERROR_GEN_FAILURE; }
+        if (rc == ERROR_SUCCESS && !TopoReached(topo, NULL)) { Log(L"display: topology %s not reached after supplied config", Dc_TopoName(topo)); rc = ERROR_GEN_FAILURE; }
         return rc;
     }
     if (topo == DC_TOPO_ONLY && only >= 0 && only < s->n) {
         idx[0] = only;
         rc = SetSupplied(s, idx, 1, FALSE);
-        if (rc == ERROR_SUCCESS && !TopoReached(topo, only)) { Log(L"display: 'only %d' not reached", only + 1); rc = ERROR_GEN_FAILURE; }
+        if (rc == ERROR_SUCCESS && !TopoReached(topo, &s->m[only])) { Log(L"display: 'only %d' not reached", only + 1); rc = ERROR_GEN_FAILURE; }
         return rc;
     }
     return ERROR_INVALID_PARAMETER;

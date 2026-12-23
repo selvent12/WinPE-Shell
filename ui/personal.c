@@ -84,14 +84,15 @@ static BOOL KeepOnStick(HWND owner)
 {
     wchar_t ini[MAX_PATH], jpg[MAX_PATH], bmp[MAX_PATH], dir[MAX_PATH], v[8];
     const wchar_t *e = Ext(P.pic), *dst;
+    int fit;
     if (!UiStickFile(L"personalize.ini", ini, _countof(ini))) {
         MessageBoxW(owner, L"The boot stick (a drive with MyPE\\mype-stick) was not found.", L"Personalize", MB_OK | MB_ICONWARNING);
         return FALSE;
     }
-    UiStickFile(L"wallpaper.jpg", jpg, _countof(jpg));
-    UiStickFile(L"wallpaper.bmp", bmp, _countof(bmp));
-    wcsncpy_s(dir, _countof(dir), ini, _TRUNCATE);
+    wcsncpy_s(dir, _countof(dir), ini, _TRUNCATE);      /* the same folder, also when the stick is pulled now */
     *wcsrchr(dir, L'\\') = 0;
+    _snwprintf_s(jpg, _countof(jpg), _TRUNCATE, L"%s\\wallpaper.jpg", dir);
+    _snwprintf_s(bmp, _countof(bmp), _TRUNCATE, L"%s\\wallpaper.bmp", dir);
     CreateDirectoryW(dir, NULL);
     if (P.pic[0]) {
         if (!_wcsicmp(e, L".jpg") || !_wcsicmp(e, L".jpeg")) dst = jpg;
@@ -101,6 +102,8 @@ static BOOL KeepOnStick(HWND owner)
             return FALSE;
         }
         if (_wcsicmp(P.pic, dst)) {
+            DWORD da = GetFileAttributesW(dst);
+            if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_REPARSE_POINT)) DeleteFileW(dst);     /* a link: replace it, do not write through it */
             if (!CopyFileW(P.pic, dst, FALSE)) {
                 wchar_t m[400];
                 _snwprintf_s(m, _countof(m), _TRUNCATE, L"The picture could not be copied to %s (error %lu).", dst, GetLastError());
@@ -110,9 +113,14 @@ static BOOL KeepOnStick(HWND owner)
             DeleteFileW(dst == jpg ? bmp : jpg);     /* the shell takes wallpaper.jpg first */
         }
     }
-    _snwprintf_s(v, _countof(v), _TRUNCATE, L"%d", (int)SendDlgItemMessageW(P.hwnd, IDP_FIT, CB_GETCURSEL, 0, 0));
-    WritePrivateProfileStringW(L"personalize", L"fit", v, ini);
-    WritePrivateProfileStringW(L"personalize", L"theme", SendDlgItemMessageW(P.hwnd, IDP_MODE, CB_GETCURSEL, 0, 0) == 1 ? L"dark" : L"light", ini);
+    fit = (int)SendDlgItemMessageW(P.hwnd, IDP_FIT, CB_GETCURSEL, 0, 0);
+    _snwprintf_s(v, _countof(v), _TRUNCATE, L"%d", fit < FIT_FILL || fit > FIT_CENTER ? FIT_FILL : fit);
+    if (!WritePrivateProfileStringW(L"personalize", L"fit", v, ini) ||
+        !WritePrivateProfileStringW(L"personalize", L"theme", SendDlgItemMessageW(P.hwnd, IDP_MODE, CB_GETCURSEL, 0, 0) == 1 ? L"dark" : L"light", ini)) {
+        Log(L"personalize: write %s FAILED err=%lu", ini, GetLastError());
+        MessageBoxW(owner, L"The settings could not be written to the boot stick (full or write-protected?).", L"Personalize", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
     WritePrivateProfileStringW(NULL, NULL, NULL, ini);
     Log(L"personalize: kept in %s", dir);
     return TRUE;
@@ -145,6 +153,7 @@ int PersonalizeApplySaved(void)
     GetPrivateProfileStringW(L"personalize", L"theme", L"", theme, _countof(theme), ini);
     if (theme[0]) SetMode(!_wcsicmp(theme, L"dark"));
     fit = GetPrivateProfileIntW(L"personalize", L"fit", FIT_FILL, ini);
+    if (fit < FIT_FILL || fit > FIT_CENTER) fit = FIT_FILL;
     if (fit != FIT_FILL) {
         if ((UiStickFile(L"wallpaper.jpg", pic, _countof(pic)) && GetFileAttributesW(pic) != INVALID_FILE_ATTRIBUTES) ||
             (UiStickFile(L"wallpaper.bmp", pic, _countof(pic)) && GetFileAttributesW(pic) != INVALID_FILE_ATTRIBUTES)) {
@@ -202,10 +211,12 @@ static void PaintPreview(HDC dc, const RECT *rc)
     if (!b) {   /* JPG / GIF: not loadable by LoadImage; the name is shown instead */
         RECT t = *rc;
         const wchar_t *n = P.pic[0] ? wcsrchr(P.pic, L'\\') : NULL;
+        HGDIOBJ of;
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(230, 230, 230));
-        SelectObject(dc, P.font);
+        of = SelectObject(dc, P.font);
         DrawTextW(dc, n ? n + 1 : L"(no picture)", -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, of);
         return;
     }
     {

@@ -7,6 +7,7 @@
  *     styles, so no DarkMode_Explorer theme) and to list views through their colours.
  */
 #include "shellui.h"
+#include "../common/bootstick.h"
 #include <shellapi.h>
 #include <stdlib.h>
 #include <commctrl.h>
@@ -207,24 +208,39 @@ void UiDarkButton(HWND b)
     SetWindowLongPtrW(b, GWLP_WNDPROC, (LONG_PTR)DarkButtonProc);
 }
 
-/* <stick>\MyPE\config\<name> on the boot stick (the fixed or removable drive with MyPE\mype-stick); FALSE: no stick */
+/* 1 bpp icon mask, all zero = "use the colour bitmap" (CreateBitmap without bits leaves it undefined) */
+HBITMAP UiIconMask(int w, int h)
+{
+    size_t cb = (size_t)((w + 15) / 16) * 2 * h;
+    BYTE *z = (BYTE *)calloc(1, cb);
+    HBITMAP b = z ? CreateBitmap(w, h, 1, 1, z) : NULL;
+    free(z);
+    return b;
+}
+
+/* a secret typed into an edit control: its buffer is overwritten before it is emptied */
+void UiWipeEdit(HWND edit)
+{
+    wchar_t x[300];
+    int n = GetWindowTextLengthW(edit);
+    if (n > 0) {
+        wmemset(x, L'x', _countof(x));
+        x[min(n, (int)_countof(x) - 1)] = 0;
+        SetWindowTextW(edit, x);
+    }
+    SetWindowTextW(edit, L"");
+}
+
+/* <stick>\MyPE\config\<name> on the boot stick (external drive with MyPE\mype-stick, bootstick.h); FALSE: no stick */
 BOOL UiStickFile(const wchar_t *name, wchar_t *path, size_t cch)
 {
     DWORD drives = GetLogicalDrives();
-    UINT old = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
-    BOOL found = FALSE;
     int d;
-    for (d = 2; d < 26 && !found; d++) {
-        wchar_t root[4] = { (wchar_t)(L'A' + d), L':', L'\\', 0 }, marker[MAX_PATH];
-        UINT t;
-        if (!(drives & (1u << d))) continue;
-        t = GetDriveTypeW(root);
-        if (t != DRIVE_REMOVABLE && t != DRIVE_FIXED) continue;
-        _snwprintf_s(marker, _countof(marker), _TRUNCATE, L"%sMyPE\\mype-stick", root);
-        if (GetFileAttributesW(marker) == INVALID_FILE_ATTRIBUTES) continue;
-        _snwprintf_s(path, cch, _TRUNCATE, L"%sMyPE\\config\\%s", root, name);
-        found = TRUE;
+    path[0] = 0;
+    for (d = 2; d < 26; d++) {
+        if (!(drives & (1u << d)) || !StickDriveMatches((wchar_t)(L'A' + d), L"MyPE\\mype-stick")) continue;
+        if (_snwprintf_s(path, cch, _TRUNCATE, L"%c:\\MyPE\\config\\%s", L'A' + d, name) > 0 && StickPathPlain(path)) return TRUE;
+        path[0] = 0;
     }
-    SetErrorMode(old);
-    return found;
+    return FALSE;
 }

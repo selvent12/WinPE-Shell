@@ -95,8 +95,8 @@ int TouchpadApplySaved(void)
     if (!UiStickFile(L"touchpad.ini", ini, _countof(ini)) || GetFileAttributesW(ini) == INVALID_FILE_ATTRIBUTES) return 0;
     if (TpRead(&tp)) {
 #define GET(k, f) do { v = GetPrivateProfileIntW(L"touchpad", k, -1, ini); if (v >= 0) f; } while (0)
-        GET(L"cursorSpeed", tp.cursorSpeed = (UINT)v);
-        GET(L"sensitivity", tp.sensitivityLevel = (TOUCHPAD_SENSITIVITY_LEVEL)v);
+        GET(L"cursorSpeed", if (v >= 1 && v <= 20) tp.cursorSpeed = (UINT)v);
+        GET(L"sensitivity", if (v <= 3) tp.sensitivityLevel = (TOUCHPAD_SENSITIVITY_LEVEL)v);
         GET(L"tap", tp.tapEnabled = v != 0);
         GET(L"twoFingerTap", tp.twoFingerTapEnabled = v != 0);
         GET(L"tapAndDrag", tp.tapAndDragEnabled = v != 0);
@@ -152,8 +152,9 @@ static void Changed(int id)
     wchar_t ini[MAX_PATH];
     if (T.loading) return;
     if (id >= IDT_SPEED && id <= IDT_MOUSEON && T.tpOk) {
+        int sens = (int)SendDlgItemMessageW(T.hwnd, IDT_SENS, CB_GETCURSEL, 0, 0);
         T.tp.cursorSpeed = (UINT)SendDlgItemMessageW(T.hwnd, IDT_SPEED, TBM_GETPOS, 0, 0);
-        T.tp.sensitivityLevel = (TOUCHPAD_SENSITIVITY_LEVEL)SendDlgItemMessageW(T.hwnd, IDT_SENS, CB_GETCURSEL, 0, 0);
+        if (sens >= 0 && sens <= 3) T.tp.sensitivityLevel = (TOUCHPAD_SENSITIVITY_LEVEL)sens;
         T.tp.tapEnabled = IsDlgButtonChecked(T.hwnd, IDT_TAP) == BST_CHECKED;
         T.tp.twoFingerTapEnabled = IsDlgButtonChecked(T.hwnd, IDT_TAP2) == BST_CHECKED;
         T.tp.tapAndDragEnabled = IsDlgButtonChecked(T.hwnd, IDT_DRAG) == BST_CHECKED;
@@ -189,7 +190,7 @@ static LRESULT CALLBACK TpProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_HSCROLL:
-        if (LOWORD(wp) == TB_ENDTRACK || LOWORD(wp) == TB_THUMBPOSITION || LOWORD(wp) == TB_PAGEUP || LOWORD(wp) == TB_PAGEDOWN || LOWORD(wp) == TB_LINEUP || LOWORD(wp) == TB_LINEDOWN)
+        if (LOWORD(wp) == TB_ENDTRACK)      /* ends every change (mouse and keys): saved once */
             Changed(GetDlgCtrlID((HWND)lp));
         return 0;
     case WM_SETTINGCHANGE:

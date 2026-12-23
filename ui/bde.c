@@ -37,7 +37,8 @@ static struct {
     double s;
     BOOL busy;
     wchar_t drive[4];
-    wchar_t key[300];               /* password / recovery key, or "keyfile:<path>" */
+    wchar_t key[300];               /* password, recovery key or path of the key file */
+    const char *mode;               /* what key is: "pw", "rk" or "kf" (a password may look like the others) */
     volatile LONG infoGen;          /* newest key information request (older answers are dropped) */
 } B;
 
@@ -89,7 +90,9 @@ static int ListLocked(HWND combo, const wchar_t *want)
 {
     DWORD mask = GetLogicalDrives();
     int n = 0, sel = 0, i;
+    DWORD old = 0;
     if (combo) SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old);      /* no "insert a disk" question */
     for (i = 2; i < 26; i++) {      /* C: .. Z: */
         wchar_t root[4] = { (wchar_t)(L'A' + i), L':', L'\\', 0 };
         UINT t;
@@ -106,6 +109,7 @@ static int ListLocked(HWND combo, const wchar_t *want)
         Log(L"bitlocker: %c: is locked", root[0]);
         n++;
     }
+    SetThreadErrorMode(old, NULL);
     if (combo && n) SendMessageW(combo, CB_SETCURSEL, sel, 0);
     return n;
 }
@@ -126,51 +130,95 @@ static const wchar_t *ErrorText(DWORD rc)
     return NULL;
 }
 
-/* worker: PowerShell gets "<drive>\n<secret>\n" on stdin; its output goes to logs\bitlocker-unlock.log */
+/* starts hidden PowerShell with exactly the given standard handles: a handle list, so that a second PowerShell started
+   at the same moment cannot inherit the pipe that carries the secret (and keep it open). It ends with this program. */
+static BOOL StartPs(const wchar_t *script, HANDLE in, HANDLE out, PROCESS_INFORMATION *pi)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static HANDLE job;
+    wchar_t sys[MAX_PATH], ps[MAX_PATH], line[2600];
+    STARTUPINFOEXW si;
+    HANDLE hs[2];
+    DWORD n = 0;
+    SIZE_T cb = 0;
+    BOOL ok = FALSE, first = FALSE;
+    if (InitOnceBeginInitialize(&once, 0, &first, NULL) && first) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+        ZeroMemory(&li, sizeof(li));
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        job = CreateJobObjectW(NULL, NULL);
+        if (job) SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+        InitOnceComplete(&once, 0, NULL);
+    }
+    if (!GetSystemDirectoryW(sys, MAX_PATH)) return FALSE;
+    if (_snwprintf_s(ps, _countof(ps), _TRUNCATE, L"%s\\WindowsPowerShell\\v1.0\\powershell.exe", sys) < 0) return FALSE;
+    if (_snwprintf_s(line, _countof(line), _TRUNCATE, L"\"%s\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"%s\"", ps, script) < 0) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    ZeroMemory(&si, sizeof(si));
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.StartupInfo.wShowWindow = SW_HIDE;
+    si.StartupInfo.hStdInput = in;
+    si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = out;
+    hs[n++] = in;
+    if (out) hs[n++] = out;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &cb);
+    si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)calloc(1, cb);
+    if (!si.lpAttributeList) { SetLastError(ERROR_OUTOFMEMORY); return FALSE; }
+    if (InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &cb)) {
+        if (UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, hs, n * sizeof(HANDLE), NULL, NULL))
+            ok = CreateProcessW(ps, line, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo, pi);
+        if (ok && job && !AssignProcessToJobObject(job, pi->hProcess)) Log(L"bitlocker: job object err=%lu", GetLastError());
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+    }
+    free(si.lpAttributeList);
+    return ok;
+}
+
+/* the lines PowerShell reads are UTF-8 ([Console]::In would use the OEM code page: other letters in a password or a path
+   would arrive changed) */
+#define PS_STDIN L"$sr=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8);"
+
+/* worker: PowerShell gets "<drive>\n<mode>\n<secret>\n" on stdin; its output goes to logs\bitlocker-unlock.log */
 static DWORD WINAPI UnlockThread(LPVOID p)
 {
     static const wchar_t script[] =
         L"$ErrorActionPreference='Stop';trap{[Console]::Error.WriteLine($_);exit 1};"
-        L"$d=[Console]::In.ReadLine();$k=[Console]::In.ReadLine();"
+        PS_STDIN L"$d=$sr.ReadLine();$m=$sr.ReadLine();$k=$sr.ReadLine();"
         L"$v=Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume|Where-Object{$_.DriveLetter -eq $d};"
         L"if(-not $v){[Console]::Error.WriteLine('no BitLocker volume '+$d);exit 2};"
-        L"if($k.StartsWith('keyfile:')){$e=Invoke-CimMethod -InputObject $v -MethodName GetExternalKeyFromFile -Arguments @{PathWithFileName=$k.Substring(8)};"
+        L"if($m -eq 'kf'){$e=Invoke-CimMethod -InputObject $v -MethodName GetExternalKeyFromFile -Arguments @{PathWithFileName=$k};"
         L"if($e.ReturnValue -ne 0){$r=$e}else{$r=Invoke-CimMethod -InputObject $v -MethodName UnlockWithExternalKey -Arguments @{ExternalKey=$e.ExternalKey}}}"
-        L"elseif($k -match '^\\d{6}(-\\d{6}){7}$'){$r=Invoke-CimMethod -InputObject $v -MethodName UnlockWithNumericalPassword -Arguments @{NumericalPassword=$k}}"
+        L"elseif($m -eq 'rk'){$r=Invoke-CimMethod -InputObject $v -MethodName UnlockWithNumericalPassword -Arguments @{NumericalPassword=$k}}"
         L"else{$r=Invoke-CimMethod -InputObject $v -MethodName UnlockWithPassphrase -Arguments @{Passphrase=$k}};"
         L"$k=$null;'ReturnValue '+$r.ReturnValue;exit [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$r.ReturnValue),0)";
-    wchar_t ps[MAX_PATH], line[2048], logf[MAX_PATH];
-    char in[1100];                 /* drive + up to 255 chars of secret in UTF-8 (3 bytes each) */
+    wchar_t logf[MAX_PATH];
+    char in[1100];                 /* drive, mode, up to 299 chars of secret in UTF-8 (3 bytes each) */
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     HANDLE rd = NULL, wr = NULL, out;
-    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     DWORD rc = 0xFFFFFFFF, n;
-    int len;
+    int len, k;
     (void)p;
 
-    ExpandEnvironmentStringsW(L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ps, MAX_PATH);
-    _snwprintf_s(line, _countof(line), _TRUNCATE, L"\"%s\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"%s\"", ps, script);
     _snwprintf_s(logf, _countof(logf), _TRUNCATE, L"%s\\bitlocker-unlock.log", WPS_LOGDIR);
     CreateDirectoryW(WPS_LOGDIR, NULL);
     out = CreateFileW(logf, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (CreatePipe(&rd, &wr, &sa, 0)) {
         SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);   /* only the read end goes to the child */
-        ZeroMemory(&si, sizeof(si));
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        si.hStdInput = rd;
-        si.hStdOutput = si.hStdError = out != INVALID_HANDLE_VALUE ? out : NULL;
-        if (CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (StartPs(script, rd, out != INVALID_HANDLE_VALUE ? out : NULL, &pi)) {
             CloseHandle(rd); rd = NULL;
-            len = WideCharToMultiByte(CP_UTF8, 0, B.drive, -1, in, 8, NULL, NULL);
-            if (len > 0) { in[len - 1] = '\n'; len += WideCharToMultiByte(CP_UTF8, 0, B.key, -1, in + len, (int)sizeof(in) - len - 2, NULL, NULL); }
-            if (len > 1) { in[len - 1] = '\n'; WriteFile(wr, in, (DWORD)len, &n, NULL); }
+            len = _snprintf_s(in, sizeof(in), _TRUNCATE, "%c:\n%s\n", (char)B.drive[0], B.mode);
+            k = len > 0 ? WideCharToMultiByte(CP_UTF8, 0, B.key, -1, in + len, (int)sizeof(in) - len - 1, NULL, NULL) : 0;
+            if (k > 1) { in[len + k - 1] = '\n'; WriteFile(wr, in, (DWORD)(len + k), &n, NULL); }
+            else Log(L"bitlocker: the key could not be converted");      /* PowerShell sees the end of its input */
             SecureZeroMemory(in, sizeof(in));
             CloseHandle(wr); wr = NULL;
-            if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_TIMEOUT) { TerminateProcess(pi.hProcess, 1); Log(L"bitlocker: PowerShell timed out"); }
-            GetExitCodeProcess(pi.hProcess, &rc);
+            if (WaitForSingleObject(pi.hProcess, 120000) != WAIT_OBJECT_0) {
+                Log(L"bitlocker: PowerShell timed out");
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 5000);
+            }
+            if (!GetExitCodeProcess(pi.hProcess, &rc) || rc == STILL_ACTIVE) rc = 1;
             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         } else Log(L"bitlocker: PowerShell start failed err=%lu", GetLastError());
     }
@@ -187,36 +235,29 @@ static DWORD WINAPI UnlockThread(LPVOID p)
 static DWORD WINAPI InfoThread(LPVOID p)
 {
     static const wchar_t script[] =
-        L"$ErrorActionPreference='Stop';trap{'ERR '+$_;exit 1};$d=[Console]::In.ReadLine();"
+        L"$ErrorActionPreference='Stop';trap{'ERR '+$_;exit 1};" PS_STDIN L"$d=$sr.ReadLine();"
         L"$v=Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume|Where-Object{$_.DriveLetter -eq $d};"
         L"if(-not $v){'ERR no BitLocker volume';exit 2};"
         L"foreach($i in (Invoke-CimMethod -InputObject $v -MethodName GetKeyProtectors -Arguments @{KeyProtectorType=[uint32]0}).VolumeKeyProtectorID)"
         L"{'P '+(Invoke-CimMethod -InputObject $v -MethodName GetKeyProtectorType -Arguments @{VolumeKeyProtectorID=$i}).KeyProtectorType+' '+$i}";
     LONG gen = (LONG)((INT_PTR)p >> 8);
     char drive[4] = { (char)((INT_PTR)p & 0xFF), ':', '\n', 0 };
-    wchar_t ps[MAX_PATH], line[2048], *text;
+    wchar_t *text;
     char out[8192];
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     HANDLE inR = NULL, inW = NULL, outR = NULL, outW = NULL;
-    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     DWORD n, got = 0;
     BOOL pw = FALSE, rk = FALSE, kf = FALSE, tpm = FALSE, other = FALSE;
-    wchar_t rkid[64] = L"";
+    wchar_t rkid[200] = L"";        /* all recovery key IDs (a drive can have several) */
+    int nrk = 0;
     char *s;
 
     out[0] = 0;
-    ExpandEnvironmentStringsW(L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ps, MAX_PATH);
-    _snwprintf_s(line, _countof(line), _TRUNCATE, L"\"%s\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"%s\"", ps, script);
     if (CreatePipe(&inR, &inW, &sa, 0) && CreatePipe(&outR, &outW, &sa, 0)) {
         SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
         SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
-        ZeroMemory(&si, sizeof(si));
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        si.hStdInput = inR; si.hStdOutput = si.hStdError = outW;
-        if (CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (StartPs(script, inR, outW, &pi)) {
             CloseHandle(inR); inR = NULL; CloseHandle(outW); outW = NULL;
             WriteFile(inW, drive, 3, &n, NULL);
             CloseHandle(inW); inW = NULL;
@@ -226,11 +267,11 @@ static DWORD WINAPI InfoThread(LPVOID p)
                 DWORD t0 = GetTickCount(), avail;
                 BOOL done = FALSE;
                 for (;;) {
-                    while (got < sizeof(out) - 1 && PeekNamedPipe(outR, NULL, 0, NULL, &avail, NULL) && avail) {
-                        DWORD want = (DWORD)(sizeof(out) - 1 - got);
-                        if (avail < want) want = avail;
-                        if (!ReadFile(outR, out + got, want, &n, NULL) || !n) break;
-                        got += n;
+                    while (PeekNamedPipe(outR, NULL, 0, NULL, &avail, NULL) && avail) {
+                        char drop[512];     /* more than fits: read and dropped, else PowerShell would wait for ever */
+                        DWORD room = (DWORD)(sizeof(out) - 1 - got);
+                        if (!ReadFile(outR, room ? out + got : drop, min(avail, room ? room : (DWORD)sizeof(drop)), &n, NULL) || !n) break;
+                        if (room) got += n;
                     }
                     if (done) break;
                     if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) done = TRUE;   /* one more read pass */
@@ -256,9 +297,10 @@ static DWORD WINAPI InfoThread(LPVOID p)
             else if (t == 2) kf = TRUE;
             else if (t == 3) {
                 rk = TRUE;
-                if (id && !rkid[0]) {
-                    int k = 0;
-                    for (id++; *id && *id != '\r' && k < 40; id++) if (*id != '{' && *id != '}') rkid[k++] = (wchar_t)*id;
+                if (id && nrk < 4) {
+                    size_t k = wcslen(rkid), e = k + 42;
+                    if (nrk++) rkid[k++] = L'\n';
+                    for (id++; *id && *id != '\r' && k < e; id++) if (*id != '{' && *id != '}') rkid[k++] = (wchar_t)*id;
                     rkid[k] = 0;
                 }
             } else if (t == 1 || (t >= 4 && t <= 6)) tpm = TRUE;
@@ -276,7 +318,7 @@ static DWORD WINAPI InfoThread(LPVOID p)
                          rk ? L" recovery key" : L"",
                          pw ? (rk ? L", password" : L" password") : L"",
                          kf ? ((rk || pw) ? L", key file" : L" key file") : L"",
-                         rk && rkid[0] ? L"\nRecovery key ID: " : L"", rk && rkid[0] ? rkid : L"",
+                         rk && rkid[0] ? (nrk > 1 ? L"\nRecovery key IDs:\n" : L"\nRecovery key ID: ") : L"", rk && rkid[0] ? rkid : L"",
                          tpm ? L"\nTPM: only in that PC's Windows - use the recovery key." : L"",
                          (!pw && !rk && !kf) ? L"\nNo password, recovery key or key file: cannot be unlocked here." : L"");
         }
@@ -330,6 +372,7 @@ static void StartUnlock(void)
         *d = 0;
     } else wcscpy_s(B.key, _countof(B.key), k);
     SecureZeroMemory(k, sizeof(k));
+    B.mode = digits == 48 ? "rk" : "pw";
     B.drive[0] = sel[0]; B.drive[1] = L':'; B.drive[2] = 0;
     SetDlgItemTextW(B.wnd, IDC_B_STATUS, L"Unlocking...");
     SetBusy(TRUE);
@@ -356,7 +399,8 @@ static void StartUnlockFile(void)
     of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&of)) return;
     SendMessageW(GetDlgItem(B.wnd, IDC_B_DRIVE), CB_GETLBTEXT, i, (LPARAM)sel);
-    _snwprintf_s(B.key, _countof(B.key), _TRUNCATE, L"keyfile:%s", path);
+    wcscpy_s(B.key, _countof(B.key), path);
+    B.mode = "kf";
     B.drive[0] = sel[0]; B.drive[1] = L':'; B.drive[2] = 0;
     SetDlgItemTextW(B.wnd, IDC_B_STATUS, L"Unlocking with the key file...");
     SetBusy(TRUE);
@@ -377,7 +421,7 @@ static void Layout(void)
                          CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     MoveWindow(GetDlgItem(h, IDC_B_L1), m, y + BS(4), x2 - m, BS(20), FALSE);
     MoveWindow(GetDlgItem(h, IDC_B_DRIVE), x2, y, ew, BS(200), FALSE); y += BS(32);
-    MoveWindow(GetDlgItem(h, IDC_B_INFO), m, y, w - 2 * m, BS(58), FALSE); y += BS(64);   /* key information: 3 lines, full width */
+    MoveWindow(GetDlgItem(h, IDC_B_INFO), m, y, w - 2 * m, BS(94), FALSE); y += BS(100);   /* key information: 5 lines, full width */
     MoveWindow(GetDlgItem(h, IDC_B_L2), m, y + BS(4), x2 - m, BS(36), FALSE);
     MoveWindow(GetDlgItem(h, IDC_B_KEY), x2, y, ew, BS(26), FALSE); y += BS(32);
     MoveWindow(GetDlgItem(h, IDC_B_SHOW), x2, y, ew, BS(22), FALSE); y += BS(30);
@@ -421,7 +465,7 @@ static LRESULT CALLBACK BdeProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         else _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"BitLocker error 0x%08lX.", rc);
         Log(L"bitlocker: %s -> 0x%08lX %s", B.drive, rc, msg);
         if (rc == 0) {
-            SetDlgItemTextW(h, IDC_B_KEY, L"");
+            UiWipeEdit(GetDlgItem(h, IDC_B_KEY));
             _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"%s unlocked.%s", B.drive,
                          ListLocked(GetDlgItem(h, IDC_B_DRIVE), NULL) ? L"" : L" No locked drive left.");
             EnableWindow(GetDlgItem(h, IDC_B_UNLOCK), SendDlgItemMessageW(h, IDC_B_DRIVE, CB_GETCOUNT, 0, 0) > 0);
@@ -450,6 +494,7 @@ static LRESULT CALLBACK BdeProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!B.busy) DestroyWindow(h);
         return 0;
     case WM_DESTROY:
+        UiWipeEdit(GetDlgItem(h, IDC_B_KEY));
         SecureZeroMemory(B.key, sizeof(B.key));
         if (B.font) DeleteObject(B.font);
         PostQuitMessage(0);

@@ -85,6 +85,10 @@ void Log(const wchar_t *fmt, ...)
     va_start(ap, fmt);
     _vsnwprintf_s(msg, _countof(msg), _TRUNCATE, fmt, ap);
     va_end(ap);
+    {   /* one line for each entry: names from outside (SSID, file, URI) must not make up entries */
+        wchar_t *c;
+        for (c = msg; *c; c++) if (*c == L'\r' || *c == L'\n') *c = L' ';
+    }
     GetLocalTime(&t);
     _snwprintf_s(line, _countof(line), _TRUNCATE, L"%04u-%02u-%02u %02u:%02u:%02u.%03u WinPE-ShellUI[%lu] %s\r\n",
                  t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId(), msg);
@@ -134,7 +138,7 @@ UINT WindowDpi(HWND h)
    *builtin = TRUE if the value is "enabled" (built-in window; only display has one). */
 static BOOL RunPlugged(const wchar_t *feature, const wchar_t *uri, BOOL *builtin)
 {
-    wchar_t cmd[2048], line[2600];
+    wchar_t cmd[2048], line[2048 + 1024 + 8];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
 
@@ -146,20 +150,16 @@ static BOOL RunPlugged(const wchar_t *feature, const wchar_t *uri, BOOL *builtin
         return FALSE;
     }
     if (uri && uri[0]) {
-        /* the URI becomes ONE quoted argument: a '"' or a control character could split it (or inject into a
-           cmd/powershell handler), trailing backslashes would escape the closing quote */
-        wchar_t u[1024];
-        size_t k, len;
-        for (k = 0; uri[k]; k++)
-            if (uri[k] == L'"' || uri[k] < 0x20) {
-                Log(L"feature %s: URI refused (quote or control character): %s", feature, uri);
-                Message(L"WinPE-Shell refused this link (invalid characters).");
-                return TRUE;
-            }
-        wcsncpy_s(u, _countof(u), uri, _TRUNCATE);
-        len = wcslen(u);
-        while (len > 0 && u[len - 1] == L'\\') u[--len] = 0;
-        _snwprintf_s(line, _countof(line), _TRUNCATE, L"%s \"%s\"", cmd, u);
+        /* the URI becomes ONE quoted argument of a handler that can be cmd or PowerShell: only characters that mean
+           nothing there (no quotes, % $ ` & | ^ ! \ or control characters) */
+        size_t k;
+        for (k = 0; uri[k] && k < 1024; k++)
+            if (!((uri[k] >= L'a' && uri[k] <= L'z') || (uri[k] >= L'A' && uri[k] <= L'Z') || (uri[k] >= L'0' && uri[k] <= L'9') || wcschr(L":._/?=-,~+", uri[k]))) break;
+        if (uri[k] || _snwprintf_s(line, _countof(line), _TRUNCATE, L"%s \"%s\"", cmd, uri) < 0) {
+            Log(L"feature %s: URI refused (%s): %s", feature, k >= 1024 ? L"too long" : L"characters", uri);
+            Message(L"WinPE-Shell refused this link (invalid characters).");
+            return TRUE;
+        }
     } else wcsncpy_s(line, _countof(line), cmd, _TRUNCATE);
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
@@ -195,31 +195,45 @@ static int OpenFeature(const wchar_t *feature, const wchar_t *uri)
     return 0;
 }
 
-/* ms-settings:<page>[?query] and ms-availablenetworks: -> feature name, or NULL (= not available in this image) */
-static const wchar_t *UriFeature(const wchar_t *uri)
+/* ms-settings:<page>[?query] -> the page in lower case ("" = another protocol) */
+static void UriPage(const wchar_t *uri, wchar_t *page, size_t cch)
 {
-    wchar_t u[512], *q, *page;
     size_t i;
-    wcsncpy_s(u, _countof(u), uri, _TRUNCATE);
-    for (i = 0; u[i]; i++) u[i] = (wchar_t)towlower(u[i]);
-    if (!wcsncmp(u, L"ms-availablenetworks:", 21)) return L"network";
-    if (wcsncmp(u, L"ms-settings:", 12)) return NULL;
-    page = u + 12;
-    while (*page == L'/') page++;
-    if ((q = wcschr(page, L'?')) != NULL) *q = 0;
-    if (!wcsncmp(page, L"network", 7)) return L"network";
-    if (!wcscmp(page, L"display") || !wcsncmp(page, L"display-", 8) || !wcscmp(page, L"screenrotation")) return L"display";
+    page[0] = 0;
+    if (_wcsnicmp(uri, L"ms-settings:", 12)) return;
+    uri += 12;
+    while (*uri == L'/') uri++;
+    wcsncpy_s(page, cch, uri, _TRUNCATE);
+    page[wcscspn(page, L"?/")] = 0;
+    for (i = 0; page[i]; i++) page[i] = (wchar_t)towlower(page[i]);
+}
+
+/* the page itself or a part of it ("display", "display-advanced"), not "displayxyz" */
+static BOOL PageIs(const wchar_t *page, const wchar_t *name)
+{
+    size_t n = wcslen(name);
+    return !wcsncmp(page, name, n) && (!page[n] || page[n] == L'-');
+}
+
+/* page (UriPage) or ms-availablenetworks: -> feature name, or NULL (= not available in this image) */
+static const wchar_t *UriFeature(const wchar_t *uri, const wchar_t *page)
+{
+    if (!_wcsnicmp(uri, L"ms-availablenetworks:", 21)) return L"network";
+    if (PageIs(page, L"network")) return L"network";
+    if (PageIs(page, L"display") || !wcscmp(page, L"screenrotation")) return L"display";
     return NULL;
 }
 
 static int HandleUri(const wchar_t *uri)
 {
+    wchar_t page[128];
     const wchar_t *f;
-    if (!_wcsnicmp(uri, L"ms-settings:dateandtime", 23)) return DateTimeWindow(0, NULL);
-    if (!_wcsnicmp(uri, L"ms-settings:devices-touchpad", 28) || !_wcsnicmp(uri, L"ms-settings:mousetouchpad", 25)) return TouchpadWindow(0, NULL);
-    if (!_wcsnicmp(uri, L"ms-settings:clipboard", 21)) return ClipboardCommand(0, NULL);
-    if (!_wcsnicmp(uri, L"ms-settings:personalization", 27) || !_wcsnicmp(uri, L"ms-settings:colors", 18)) return PersonalizeWindow(0, NULL);
-    f = UriFeature(uri);
+    UriPage(uri, page, _countof(page));
+    if (PageIs(page, L"dateandtime")) { Log(L"uri '%s' -> date and time", uri); return DateTimeWindow(0, NULL); }
+    if (PageIs(page, L"devices-touchpad") || PageIs(page, L"mousetouchpad")) { Log(L"uri '%s' -> touchpad", uri); return TouchpadWindow(0, NULL); }
+    if (PageIs(page, L"clipboard")) { Log(L"uri '%s' -> clipboard", uri); return ClipboardCommand(0, NULL); }
+    if (PageIs(page, L"personalization") || PageIs(page, L"colors")) { Log(L"uri '%s' -> personalize", uri); return PersonalizeWindow(0, NULL); }
+    f = UriFeature(uri, page);
     Log(L"uri '%s' -> %s", uri, f ? f : L"(not available)");
     if (f) return OpenFeature(f, uri);
     Message(L"'%s' is not available in this image.", uri);
@@ -240,6 +254,8 @@ static int g_focus = 1, g_hover = -1, g_pressed = -1, g_downOutside = 0, g_done 
 static BOOL g_dryrun = FALSE;
 static double g_s = 1.0;      /* DPI scale of the primary monitor */
 static HFONT g_font, g_fontSmall;
+static HANDLE g_ovMutex;       /* single instance */
+static void OvUnlock(void) { if (g_ovMutex) { ReleaseMutex(g_ovMutex); CloseHandle(g_ovMutex); g_ovMutex = NULL; } }
 
 static double Clamp01(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
@@ -436,6 +452,7 @@ static void DoAction(int i)
         PostQuitMessage(0);
         return;
     }
+    OvUnlock();     /* the overlay is gone: when wpeutil hangs or fails, the dialog can be opened again */
     GetSystemDirectoryW(exe, MAX_PATH);
     wcscat_s(exe, _countof(exe), L"\\wpeutil.exe");
     _snwprintf_s(line, _countof(line), _TRUNCATE, L"\"%s\" %s", exe, g_btn[i].verb);
@@ -443,8 +460,9 @@ static void DoAction(int i)
     si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     Log(L"action %s: %s", g_btn[i].label, line);
     if (!CreateProcessW(NULL, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        Log(L"wpeutil start FAILED err=%lu", GetLastError());
-        Message(L"WinPE-Shell could not run:\n%s\n\nError %lu.", line, GetLastError());
+        DWORD e = GetLastError();
+        Log(L"wpeutil start FAILED err=%lu", e);
+        Message(L"WinPE-Shell could not run:\n%s\n\nError %lu.", line, e);
     } else {
         CloseHandle(pi.hThread);
         if (WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &rc);
@@ -549,17 +567,16 @@ static int ShutdownDialog(BOOL focusRestart)
 {
     HINSTANCE hi = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
-    HANDLE mutex;
     Overlay *p;
     MSG msg;
     int i;
 
-    mutex = CreateMutexW(NULL, TRUE, OV_MUTEX);
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND other = FindWindowW(OV_CLASS, NULL);
+    g_ovMutex = CreateMutexW(NULL, TRUE, OV_MUTEX);
+    if (g_ovMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND other = FindWindowW(OV_CLASS, L"WinPE-Shell Shutdown");    /* the primary one: it has the buttons */
         Log(L"overlay already open (hwnd %p) - brought to front", (void *)other);
         if (other) ForceForeground(other);
-        CloseHandle(mutex);
+        CloseHandle(g_ovMutex); g_ovMutex = NULL;
         return 0;
     }
 
@@ -607,7 +624,7 @@ static int ShutdownDialog(BOOL focusRestart)
     }
     if (g_font) DeleteObject(g_font);
     if (g_fontSmall) DeleteObject(g_fontSmall);
-    if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
+    OvUnlock();
     return 0;
 }
 
@@ -642,6 +659,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     const wchar_t *cmd;
     (void)hInst; (void)hPrev; (void)cmdLine; (void)nShow;
 
+    /* no DLL and no program from the current directory (it can be a folder of the serviced PC) */
+    SetDllDirectoryW(L"");
+    SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
     SetDpiAware();
     g_argc = argc; g_argv = argv;
     if (!argv || argc < 2) {

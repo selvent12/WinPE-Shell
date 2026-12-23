@@ -66,13 +66,13 @@
 enum { NS_OFF = 0, NS_ON, NS_CONNECTED, NS_TURNING_ON, NS_TURNING_OFF };
 static const wchar_t *s_stateName[] = { L"off", L"on", L"connected", L"turning-on", L"turning-off" };
 
-/* exit codes of "net on|off" (also shown by the tray) */
-enum { NRC_OK = 0, NRC_NOTMANUAL = 3, NRC_BUSY = 4, NRC_NOADAPTER = 5, NRC_NOLEASE = 6, NRC_NOTVERIFIED = 7 };
+/* exit codes of "net on|off" (also shown by the tray); 8-10: "net ip" (ipcfg.c) */
+enum { NRC_OK = 0, NRC_NOTMANUAL = 3, NRC_BUSY = 4, NRC_NOADAPTER = 5, NRC_NOLEASE = 6, NRC_NOTVERIFIED = 7, NRC_NOFIREWALL = 11 };
 
 static const GUID kNetClass = { 0x4d36e972, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 
 typedef struct { wchar_t mode[32]; wchar_t on[1024]; wchar_t off[1024]; wchar_t bootDis[256]; wchar_t dnsName[256]; DWORD wait; } NetCfg;
-typedef struct { wchar_t name[96]; wchar_t desc[160]; wchar_t ipv4[160]; wchar_t gw[48]; wchar_t dhcp[48]; wchar_t dns[100]; wchar_t mac[24]; DWORD type, ifIndex; BOOL up, dhcpOn; int nIp, nLease; } NetAdapter;
+typedef struct { wchar_t name[96]; wchar_t desc[160]; wchar_t ipv4[160]; wchar_t gw[48]; wchar_t dhcp[48]; wchar_t dns[100]; wchar_t mac[24]; DWORD type, ifIndex; BOOL up, dhcpOn; int nIp, nLease, nIp6; } NetAdapter;   /* nIp6: without fe80:: */
 
 /* ======================================================================================================== */
 /* helpers                                                                                                   */
@@ -92,6 +92,15 @@ static void NetLoadCfg(NetCfg *c)
     c->wait = GetPrivateProfileIntW(L"network", L"waitSeconds", 60, WPS_INI);
     if (c->wait < 5) c->wait = 5;
     if (c->wait > 600) c->wait = 600;
+}
+
+/* appends src (after sep when dst is not empty) only when both fit */
+static void ListAdd(wchar_t *dst, size_t cch, const wchar_t *sep, const wchar_t *src)
+{
+    size_t have = wcslen(dst);
+    if (!src[0] || have + (have ? wcslen(sep) : 0) + wcslen(src) >= cch) return;
+    if (have) wcscat_s(dst, cch, sep);
+    wcscat_s(dst, cch, src);
 }
 
 static BOOL NetManual(const NetCfg *c) { return !_wcsicmp(c->mode, L"manual"); }
@@ -327,12 +336,16 @@ static int NetAdapters(NetAdapter *a, int max)
         }
         for (u = p->FirstUnicastAddress; u; u = u->Next) {
             wchar_t ip[24];
+            if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET6) {
+                const BYTE *b6 = (const BYTE *)&((const SOCKADDR_IN6 *)u->Address.lpSockaddr)->sin6_addr;
+                if (!(b6[0] == 0xFE && (b6[1] & 0xC0) == 0x80)) x->nIp6++;
+                continue;
+            }
             Ip4(u->Address.lpSockaddr, ip, _countof(ip));
             if (!ip[0]) continue;
             x->nIp++;
             if (wcsncmp(ip, L"169.254.", 8)) x->nLease++;
-            if (x->ipv4[0]) wcscat_s(x->ipv4, _countof(x->ipv4), L", ");
-            if (wcslen(x->ipv4) + wcslen(ip) + 2 < _countof(x->ipv4)) wcscat_s(x->ipv4, _countof(x->ipv4), ip);
+            ListAdd(x->ipv4, _countof(x->ipv4), L", ", ip);
         }
         if (p->FirstGatewayAddress) {
             IP_ADAPTER_GATEWAY_ADDRESS_LH *g;
@@ -344,9 +357,7 @@ static int NetAdapters(NetAdapter *a, int max)
             for (d = p->FirstDnsServerAddress; d; d = d->Next) {
                 wchar_t ip[24];
                 Ip4(d->Address.lpSockaddr, ip, _countof(ip));
-                if (!ip[0] || wcslen(x->dns) + wcslen(ip) + 2 >= _countof(x->dns)) continue;
-                if (x->dns[0]) wcscat_s(x->dns, _countof(x->dns), L" ");
-                wcscat_s(x->dns, _countof(x->dns), ip);
+                ListAdd(x->dns, _countof(x->dns), L" ", ip);
             }
         }
     }
@@ -365,20 +376,31 @@ static int NetIPv4(int *leases, wchar_t *list, size_t cch)
     for (i = 0; i < n; i++) {
         ips += a[i].nIp;
         if (leases && a[i].up) *leases += a[i].nLease;
-        if (list && a[i].ipv4[0]) { if (list[0]) wcscat_s(list, cch, L" "); if (wcslen(list) + wcslen(a[i].ipv4) + 1 < cch) wcscat_s(list, cch, a[i].ipv4); }
+        if (list) ListAdd(list, cch, L" ", a[i].ipv4);
     }
+    return ips;
+}
+
+/* IPv6 addresses (not link-local) on adapters that are up: a network without DHCP for IPv4 still gives them */
+static int NetIPv6(void)
+{
+    NetAdapter a[MAXAD];
+    int n = NetAdapters(a, MAXAD), i, ips = 0;
+    for (i = 0; i < n; i++) if (a[i].up) ips += a[i].nIp6;
     return ips;
 }
 
 /* ---- NIC devices (SetupAPI + CfgMgr32): enable/disable the physical ones ---- */
 
-static int NetDevices(BOOL enable, BOOL dryRun)
+/* *alive (may be NULL) = physical NICs that still run after "disable" */
+static int NetDevicesEx(BOOL enable, BOOL dryRun, int *alive)
 {
     HDEVINFO di = SetupDiGetClassDevsW(&kNetClass, NULL, NULL, DIGCF_PRESENT);
     SP_DEVINFO_DATA dd;
     DWORD i;
     int phys = 0;
-    if (di == INVALID_HANDLE_VALUE) { Log(L"net: SetupDiGetClassDevs FAILED err=%lu", GetLastError()); return 0; }
+    if (alive) *alive = 0;
+    if (di == INVALID_HANDLE_VALUE) { Log(L"net: SetupDiGetClassDevs FAILED err=%lu", GetLastError()); if (alive) *alive = 1; return 0; }
     for (i = 0; ; i++) {
         wchar_t id[400], fn[256];
         ULONG st = 0, prob = 0;
@@ -400,12 +422,20 @@ static int NetDevices(BOOL enable, BOOL dryRun)
             } else Log(L"net: NIC %s [%s] enabled already (status=0x%lx problem=%lu)", fn, id, st, prob);
         } else {
             if (cr == CR_SUCCESS && (st & DN_HAS_PROBLEM) && prob == CM_PROB_DISABLED) Log(L"net: NIC %s [%s] disabled already", fn, id);
-            else { cr = CM_Disable_DevNode(dd.DevInst, CM_DISABLE_UI_NOT_OK); Log(L"net: NIC %s [%s] disable (until reboot) -> cr=%lu", fn, id, cr); }
+            else {
+                cr = CM_Disable_DevNode(dd.DevInst, CM_DISABLE_UI_NOT_OK);
+                st = prob = 0;
+                if (CM_Get_DevNode_Status(&st, &prob, dd.DevInst, 0) == CR_SUCCESS && (st & DN_STARTED)) {
+                    if (alive) (*alive)++;
+                    Log(L"net: NIC %s [%s] disable -> cr=%lu, WARNING: it still runs (status=0x%lx)", fn, id, cr, st);
+                } else Log(L"net: NIC %s [%s] disable (until reboot) -> cr=%lu", fn, id, cr);
+            }
         }
     }
     SetupDiDestroyDeviceInfoList(di);
     return phys;
 }
+static int NetDevices(BOOL enable, BOOL dryRun) { return NetDevicesEx(enable, dryRun, NULL); }
 
 /* Network controllers without a driver: wpeinit with EnableNetwork=false does not install devices and "wpeutil
    InitializeNetwork" then returns at once (VM run B 2026-11-24: e1000e stayed "problem 18", no adapter). Installs the
@@ -544,8 +574,10 @@ static void NetDnsCheck(const NetCfg *c)
 static HANDLE NetLock(void)
 {
     HANDLE m = CreateMutexW(NULL, FALSE, NET_OPMUTEX);
+    DWORD w;
     if (!m) return NULL;
-    if (WaitForSingleObject(m, 0) == WAIT_TIMEOUT) { CloseHandle(m); return NULL; }
+    w = WaitForSingleObject(m, 0);
+    if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { CloseHandle(m); return NULL; }
     return m;
 }
 static void NetUnlock(HANDLE m) { if (m) { ReleaseMutex(m); CloseHandle(m); } }
@@ -561,7 +593,8 @@ static int NetOn(BOOL quiet)
     wchar_t buf[1024], *tok, *ctx = NULL, failed[512] = L"", list[256];
     NetAdapter a[MAXAD];
     int n, i, leases = 0, rcode;
-    DWORD t0 = GetTickCount(), deadline, rcInit, rcWait;
+    DWORD t0 = GetTickCount(), deadline, rcInit, rcWait, rcFw;
+    BOOL fw = FALSE, miss;
     HANDLE lock;
 
     NetLoadCfg(&c);
@@ -573,27 +606,36 @@ static int NetOn(BOOL quiet)
     if (!(lock = NetLock())) { Log(L"net on: another network operation is running"); if (!quiet) Message(L"A network operation is already running. Please wait."); return NRC_BUSY; }
     NetSetState(L"turning-on");
     Log(L"net on: begin (services %s; wait %lu s)", c.on, c.wait);
-    NetDevices(TRUE, FALSE);
-    Wpeutil(L"EnableFirewall", 30000);
-    /* InitializeNetwork first: it installs the NIC/WLAN devices (and binds the network components to them) */
-    rcInit = Wpeutil(L"InitializeNetwork", 120000);
-    if (NetInstallNics()) Sleep(3000);   /* let NDIS bind the new adapters */
-    NetDevices(TRUE, FALSE);   /* NICs installed above / by InitializeNetwork, or disabled by an earlier "net off" */
+    /* the firewall before any adapter: no moment on the network without it */
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) Log(L"net on: OpenSCManager FAILED err=%lu", GetLastError());
     else {
         SvcSetStartList(scm, c.bootDis, SERVICE_DEMAND_START);
+        SvcStart(scm, L"BFE", &miss);
+        fw = SvcStart(scm, L"MpsSvc", &miss);
+    }
+    rcFw = Wpeutil(L"EnableFirewall", 30000);
+    if (rcFw || !fw) Log(L"net on: WARNING: the firewall is not active yet (EnableFirewall rc=%ld, MpsSvc %s)", (long)rcFw, fw ? L"running" : L"not running");
+    NetDevices(TRUE, FALSE);
+    /* InitializeNetwork first: it installs the NIC/WLAN devices (and binds the network components to them) */
+    rcInit = Wpeutil(L"InitializeNetwork", 120000);
+    if (NetInstallNics()) Sleep(3000);   /* let NDIS bind the new adapters */
+    NetDevices(TRUE, FALSE);   /* NICs installed above / by InitializeNetwork, or disabled by an earlier "net off" */
+    if (scm) {
         wcsncpy_s(buf, _countof(buf), c.on, _TRUNCATE);
         for (tok = wcstok_s(buf, L", ", &ctx); tok; tok = wcstok_s(NULL, L", ", &ctx)) {
             BOOL missing;
-            if (!SvcStart(scm, tok, &missing) && !missing) { if (failed[0]) wcscat_s(failed, _countof(failed), L", "); if (wcslen(failed) + wcslen(tok) < 480) wcscat_s(failed, _countof(failed), tok); }
+            if (!SvcStart(scm, tok, &missing) && !missing) ListAdd(failed, _countof(failed), L", ", tok);
         }
+        if (rcFw) rcFw = Wpeutil(L"EnableFirewall", 30000);      /* it may need the services started just now */
+        fw = rcFw == 0 && SvcCurrent(scm, L"MpsSvc") == SERVICE_RUNNING;
+        if (!fw) Log(L"net on: WARNING: the network is on WITHOUT the firewall (EnableFirewall rc=%ld, MpsSvc state %lu)", (long)rcFw, SvcCurrent(scm, L"MpsSvc"));
         Log(L"net on: NativeWifiP (Native Wifi filter, loaded by NDIS for WLAN adapters) state %lu", SvcCurrent(scm, L"NativeWifiP"));
     }
     IpCfgApplySaved();      /* manual IP / DNS kept on the boot stick (ipcfg.c) */
+    deadline = GetTickCount() + c.wait * 1000;      /* from here: installing drivers can take longer than waitSeconds */
     rcWait = Wpeutil(L"WaitForNetwork", c.wait * 1000);
     n = NetAdapters(a, MAXAD);
-    deadline = t0 + c.wait * 1000;
     while (n > 0 && NetIPv4(&leases, NULL, 0) >= 0 && !leases && (LONG)(deadline - GetTickCount()) > 0) { Sleep(1000); n = NetAdapters(a, MAXAD); }
     NetIPv4(&leases, list, _countof(list));
     if (scm) {
@@ -601,8 +643,8 @@ static int NetOn(BOOL quiet)
         wcsncpy_s(buf, _countof(buf), c.on, _TRUNCATE); ctx = NULL;
         for (tok = wcstok_s(buf, L", ", &ctx); tok; tok = wcstok_s(NULL, L", ", &ctx)) {
             wchar_t one[64];
-            _snwprintf_s(one, _countof(one), _TRUNCATE, L"%s%s=%lu", st[0] ? L" " : L"", tok, SvcCurrent(scm, tok));
-            if (wcslen(st) + wcslen(one) < _countof(st)) wcscat_s(st, _countof(st), one);
+            _snwprintf_s(one, _countof(one), _TRUNCATE, L"%s=%lu", tok, SvcCurrent(scm, tok));
+            ListAdd(st, _countof(st), L" ", one);
         }
         Log(L"net on: service states (4=running, 0=absent): %s", st);
         CloseServiceHandle(scm);
@@ -610,12 +652,15 @@ static int NetOn(BOOL quiet)
     for (i = 0; i < n; i++) Log(L"net on: adapter '%s' (%s) type=%lu up=%d IPv4=[%s] gateway=%s DHCP server=%s DNS servers=[%s]", a[i].name, a[i].desc, a[i].type, a[i].up, a[i].ipv4, a[i].gw, a[i].dhcp, a[i].dns);
     NetDnsCheck(&c);
     NetSetState(L"on");
-    rcode = n == 0 ? NRC_NOADAPTER : (leases ? NRC_OK : NRC_NOLEASE);
+    rcode = n == 0 ? NRC_NOADAPTER : (!fw ? NRC_NOFIREWALL : (leases ? NRC_OK : NRC_NOLEASE));
     Log(L"net on: done in %lu ms: adapters=%d IPv4 leases=%d [%s] InitializeNetwork=%ld WaitForNetwork=%ld failed services=[%s] -> rc=%d",
         GetTickCount() - t0, n, leases, list, (long)rcInit, (long)rcWait, failed, rcode);
     NetUnlock(lock);
     if (!quiet) {
-        if (n == 0)
+        if (rcode == NRC_NOFIREWALL)
+            Message(L"Network is ON, but the Windows firewall is NOT active.\n\nOther devices on this network can reach this PC. Turn the network off if you do not trust it (see logs\\winpe-shellui.log).%s%s",
+                    list[0] ? L"\n\nIP address: " : L"", list);
+        else if (n == 0)
             Message(L"Network is ON, but no network adapter was found.\n\nThe network card or Wi-Fi card probably needs a driver that is not in this image "
                     L"(it can be exported from the installed Windows, like the display driver).%s%s",
                     failed[0] ? L"\n\nServices that did not start: " : L"", failed);
@@ -627,12 +672,13 @@ static int NetOn(BOOL quiet)
     return rcode;
 }
 
-static int NetOff(BOOL quiet, BOOL boot)
+/* finish: the background end of "net off /boot"; it does nothing when the network was turned on in the meantime */
+static int NetOff(BOOL quiet, BOOL boot, BOOL finish)
 {
     NetCfg c;
     SC_HANDLE scm;
     wchar_t buf[1024], *tok, *ctx = NULL, running[256] = L"", list[256];
-    int ips, leases = 0, phys, k, rcode;
+    int ips, ips6 = 0, leases = 0, phys, alive = 0, k, rcode;
     DWORD t0 = GetTickCount();
     HANDLE lock;
 
@@ -643,6 +689,15 @@ static int NetOff(BOOL quiet, BOOL boot)
         return NRC_NOTMANUAL;
     }
     if (!(lock = NetLock())) { Log(L"net off: another network operation is running"); if (!quiet) Message(L"A network operation is already running. Please wait."); return NRC_BUSY; }
+    if (finish) {
+        wchar_t st[32];
+        NetGetState(st, _countof(st));      /* "net off /boot" left "off"; the lock keeps it as it is now */
+        if (_wcsicmp(st, L"off")) {
+            Log(L"net off /finish: state is '%s' now - nothing to finish", st);
+            NetUnlock(lock);
+            return NRC_OK;
+        }
+    }
     NetSetState(L"turning-off");
     Log(L"net off%s: begin", boot ? L" /boot" : L"");
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
@@ -652,6 +707,8 @@ static int NetOff(BOOL quiet, BOOL boot)
         int n = NetAdapters(a, MAXAD), i;
         for (i = 0; i < n; i++) if (a[i].dhcpOn && a[i].nLease) {
             wchar_t cmd[MAX_PATH + 160], sys[MAX_PATH];
+            size_t nl = wcslen(a[i].name);
+            if (!nl || wcschr(a[i].name, L'"') || a[i].name[nl - 1] == L'\\') continue;      /* cannot be quoted; the lease ends by itself */
             GetSystemDirectoryW(sys, MAX_PATH);
             _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\\ipconfig.exe\" /release \"%s\"", sys, a[i].name);
             Log(L"net off: ipconfig /release \"%s\" -> rc=%ld", a[i].name, (long)RunWait(cmd, 20000, NULL));
@@ -662,12 +719,10 @@ static int NetOff(BOOL quiet, BOOL boot)
        shell, so /boot only sends the stops (short wait), disables the adapters (= no network) and leaves the rest to a
        background "net off /finish". */
     if (boot) s_stopWaitMs = 3000;
+    phys = NetDevicesEx(FALSE, FALSE, &alive);      /* before the services: off at once, not after a minute of stopping */
     if (scm) {
         wcsncpy_s(buf, _countof(buf), c.off, _TRUNCATE);
         for (tok = wcstok_s(buf, L", ", &ctx); tok; tok = wcstok_s(NULL, L", ", &ctx)) SvcStopTree(scm, tok, 0);
-    }
-    phys = NetDevices(FALSE, FALSE);
-    if (scm) {
         /* second pass: a service restarted by the adapter change, or still STOP_PENDING. Wait up to 40 s, stop again. */
         if (!boot) {
             DWORD t1 = GetTickCount();
@@ -697,6 +752,7 @@ static int NetOff(BOOL quiet, BOOL boot)
     /* verify */
     for (k = 0; k < 20 && (ips = NetIPv4(&leases, list, _countof(list))) > 0; k++) Sleep(500);
     ips = NetIPv4(&leases, list, _countof(list));
+    ips6 = NetIPv6();
     if (scm) {
         wcsncpy_s(buf, _countof(buf), c.off, _TRUNCATE); ctx = NULL;
         for (tok = wcstok_s(buf, L", ", &ctx); tok; tok = wcstok_s(NULL, L", ", &ctx)) {
@@ -705,13 +761,13 @@ static int NetOff(BOOL quiet, BOOL boot)
                 Log(L"net off: %s still running: it refuses stop by design; start type disabled, no adapter/IP so no traffic (accepted)", tok);
                 continue;
             }
-            if (s && s != SERVICE_STOPPED) { if (running[0]) wcscat_s(running, _countof(running), L", "); if (wcslen(running) + wcslen(tok) < 240) wcscat_s(running, _countof(running), tok); }
+            if (s && s != SERVICE_STOPPED) ListAdd(running, _countof(running), L", ", tok);
         }
         CloseServiceHandle(scm);
     }
     NetSetState(L"off");
-    rcode = (ips == 0 && !running[0]) ? NRC_OK : NRC_NOTVERIFIED;
-    if (boot && ips == 0 && running[0]) {
+    rcode = (ips == 0 && ips6 == 0 && !alive && !running[0]) ? NRC_OK : NRC_NOTVERIFIED;
+    if (boot && ips == 0 && ips6 == 0 && !alive && running[0]) {
         /* adapters disabled + no IPv4: no network. The services still stopping are finished (and verified) by a
            background "net off /finish", started after the lock is released (it takes the same lock). */
         Log(L"net off /boot: done in %lu ms: physical NICs=%d IPv4 addresses=0 -> OFF (adapters disabled); still stopping=[%s] -> finished in the background (net off /finish)",
@@ -728,12 +784,12 @@ static int NetOff(BOOL quiet, BOOL boot)
         }
         return NRC_OK;
     }
-    Log(L"net off%s: done in %lu ms: physical NICs=%d IPv4 addresses=%d [%s] still running=[%s] -> %s", boot ? L" /boot" : L"",
-        GetTickCount() - t0, phys, ips, list, running, rcode == NRC_OK ? L"OFF verified" : L"WARNING: OFF NOT verified");
+    Log(L"net off%s: done in %lu ms: physical NICs=%d (not disabled: %d) IPv4 addresses=%d [%s] IPv6 addresses=%d still running=[%s] -> %s", boot ? L" /boot" : L"",
+        GetTickCount() - t0, phys, alive, ips, list, ips6, running, rcode == NRC_OK ? L"OFF verified" : L"WARNING: OFF NOT verified");
     NetUnlock(lock);
     if (!quiet && !boot) {
         if (rcode == NRC_OK) Message(L"Network is OFF.");
-        else Message(L"Network was switched off, but the check failed:\nIPv4 addresses: %s\nservices still running: %s\n\nSee logs\\winpe-shellui.log next to WinPE-ShellUI.exe.", list[0] ? list : L"none", running[0] ? running : L"none");
+        else Message(L"Network was switched off, but the check failed:\nIPv4 addresses: %s\nIPv6 addresses: %d\nadapters not disabled: %d\nservices still running: %s\n\nSee logs\\winpe-shellui.log next to WinPE-ShellUI.exe.", list[0] ? list : L"none", ips6, alive, running[0] ? running : L"none");
     }
     return rcode;
 }
@@ -760,7 +816,7 @@ static int NetState(wchar_t *ips, size_t cch)
     if (leases) return NS_CONNECTED;
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     if (scm) { dhcp = SvcCurrent(scm, L"Dhcp"); CloseServiceHandle(scm); }
-    if (!_wcsicmp(s, L"on") || dhcp == SERVICE_RUNNING) return NS_ON;
+    if (!_wcsicmp(s, L"on") || dhcp == SERVICE_RUNNING || NetIPv6()) return NS_ON;
     return NS_OFF;
 }
 
@@ -769,7 +825,7 @@ static int NetToggle(BOOL quiet)
     wchar_t ips[128];
     int st = NetState(ips, _countof(ips));
     Log(L"net toggle: state %s", s_stateName[st]);
-    if (st == NS_ON || st == NS_CONNECTED || st == NS_TURNING_ON) return NetOff(quiet, FALSE);
+    if (st == NS_ON || st == NS_CONNECTED || st == NS_TURNING_ON) return NetOff(quiet, FALSE, FALSE);
     return NetOn(quiet);
 }
 
@@ -785,17 +841,17 @@ int NetQuickState(void)
 
 int NetCommand(int argc, wchar_t **argv)
 {
-    BOOL quiet = FALSE, boot = FALSE;
+    BOOL quiet = FALSE, boot = FALSE, finish = FALSE;
     const wchar_t *verb = argc > 2 ? argv[2] : L"";
     int i;
     for (i = 3; i < argc; i++) {
         if (!_wcsicmp(argv[i], L"/quiet") || !_wcsicmp(argv[i], L"-quiet")) quiet = TRUE;
         else if (!_wcsicmp(argv[i], L"/boot") || !_wcsicmp(argv[i], L"-boot")) { boot = TRUE; quiet = TRUE; }
-        else if (!_wcsicmp(argv[i], L"/finish")) { quiet = TRUE; Log(L"net off /finish: background stop of the services left by \"net off /boot\""); }
+        else if (!_wcsicmp(argv[i], L"/finish")) { quiet = finish = TRUE; Log(L"net off /finish: background stop of the services left by \"net off /boot\""); }
     }
     if (!_wcsicmp(verb, L"ip")) return IpCfgCommand(argc, argv);
     if (!_wcsicmp(verb, L"on")) return NetOn(quiet);
-    if (!_wcsicmp(verb, L"off")) return NetOff(quiet, boot);
+    if (!_wcsicmp(verb, L"off")) return NetOff(quiet, boot, finish);
     if (!_wcsicmp(verb, L"toggle")) return NetToggle(quiet);
     if (!_wcsicmp(verb, L"status")) {
         wchar_t ips[256];
@@ -897,7 +953,7 @@ static HICON MakeNetIcon(int state, int sz)
             Px(bits, sz, x, y, dot, Cl(r - d + 0.5));
         }
     }
-    mask = CreateBitmap(sz, sz, 1, 1, NULL);
+    mask = UiIconMask(sz, sz);
     ZeroMemory(&ii, sizeof(ii));
     ii.fIcon = TRUE; ii.hbmColor = color; ii.hbmMask = mask;
     ic = CreateIconIndirect(&ii);
@@ -1019,7 +1075,8 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             Log(L"tray-net: net %s finished rc=%lu", T.opWant == NS_ON ? L"on" : L"off", rc);
             TrayUpdate(TRUE);
             if (T.opWant == NS_ON) TrayBalloon(rc == NRC_OK ? L"Network is ON." : (rc == NRC_NOADAPTER ? L"Network is ON, but no network adapter was found." :
-                                                (rc == NRC_NOLEASE ? L"Network is ON, no IP address yet." : L"Network could not be switched on (see winpe-shellui.log).")));
+                                                (rc == NRC_NOLEASE ? L"Network is ON, no IP address yet." : (rc == NRC_NOFIREWALL ? L"Network is ON, but the firewall is NOT active (see winpe-shellui.log)." :
+                                                L"Network could not be switched on (see winpe-shellui.log)."))));
             else TrayBalloon(rc == NRC_OK ? L"Network is OFF." : L"Network switched off, but the check failed (see winpe-shellui.log).");
         } else TrayUpdate(FALSE);
         return 0;
@@ -1036,6 +1093,15 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
         return 0;   /* the tray icon has no exit */
     case WM_DESTROY:
+        {
+            NOTIFYICONDATAW nd;
+            KillTimer(h, 1);
+            ZeroMemory(&nd, sizeof(nd));
+            nd.cbSize = sizeof(nd); nd.hWnd = h; nd.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &nd);
+            if (T.icon) { DestroyIcon(T.icon); T.icon = NULL; }
+            if (T.op) { CloseHandle(T.op); T.op = NULL; }
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -1182,13 +1248,20 @@ static void WifiOpen(void)
     else _snwprintf_s(N.wifiMsg, _countof(N.wifiMsg), _TRUNCATE, L"Wi-Fi adapter: %s", N.ifDesc);
 }
 
+static BOOL SameNet(const WNet *w, const DOT11_SSID *ssid, BOOL secured, DOT11_AUTH_ALGORITHM auth)
+{
+    return w->ssid.uSSIDLength == ssid->uSSIDLength && ssid->uSSIDLength <= sizeof(ssid->ucSSID) &&
+           !memcmp(w->ssid.ucSSID, ssid->ucSSID, ssid->uSSIDLength) && !w->secured == !secured && w->auth == auth;
+}
+
 static void WifiList(void)
 {
     PWLAN_AVAILABLE_NETWORK_LIST nl = NULL;
     DWORD rc, i;
     int k, sel = ListView_GetNextItem(N.list, -1, LVNI_SELECTED);
-    wchar_t selName[72] = L"";
-    if (sel >= 0 && sel < N.nNets) wcsncpy_s(selName, _countof(selName), N.nets[sel].name, _TRUNCATE);
+    WNet was;
+    ZeroMemory(&was, sizeof(was));
+    if (sel >= 0 && sel < N.nNets) was = N.nets[sel];
     N.lastList = GetTickCount();
     if (!N.wh || !N.haveIf) return;
     rc = W.List(N.wh, &N.ifGuid, 0, NULL, &nl);
@@ -1200,7 +1273,8 @@ static void WifiList(void)
         int dup = -1;
         SsidText(&a->dot11Ssid, name, _countof(name));
         if (!name[0]) continue;                                   /* hidden networks are not listed */
-        for (k = 0; k < N.nNets; k++) if (!wcscmp(N.nets[k].name, name)) dup = k;
+        /* the same name with another security is another entry: an open copy must not take the place of the real one */
+        for (k = 0; k < N.nNets; k++) if (SameNet(&N.nets[k], &a->dot11Ssid, a->bSecurityEnabled, a->dot11DefaultAuthAlgorithm)) dup = k;
         if (dup >= 0) { if (a->dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) N.nets[dup].connected = TRUE; if (a->wlanSignalQuality > N.nets[dup].quality) N.nets[dup].quality = a->wlanSignalQuality; continue; }
         N.nets[N.nNets].ssid = a->dot11Ssid; N.nets[N.nNets].bss = a->dot11BssType; N.nets[N.nNets].auth = a->dot11DefaultAuthAlgorithm;
         N.nets[N.nNets].cipher = a->dot11DefaultCipherAlgorithm; N.nets[N.nNets].secured = a->bSecurityEnabled;
@@ -1221,7 +1295,7 @@ static void WifiList(void)
         ListView_SetItemText(N.list, k, 1, q);
         ListView_SetItemText(N.list, k, 2, (LPWSTR)AuthText(&N.nets[k]));
         ListView_SetItemText(N.list, k, 3, N.nets[k].connected ? L"Connected" : L"");
-        if (selName[0] && !wcscmp(selName, N.nets[k].name)) ListView_SetItemState(N.list, k, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        if (was.name[0] && SameNet(&was, &N.nets[k].ssid, N.nets[k].secured, N.nets[k].auth)) ListView_SetItemState(N.list, k, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
     SendMessageW(N.list, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(N.list, NULL, TRUE);
@@ -1256,8 +1330,14 @@ static void WifiConnect(void)
     else { _snwprintf_s(st, _countof(st), _TRUNCATE, L"'%s' uses %s, which WinPE-Shell cannot connect to.", w->name, AuthText(w)); NSetText(IDC_N_WIFISTATUS, st); return; }
     GetWindowTextW(NCtl(IDC_N_PW), pw, _countof(pw));
     plen = wcslen(pw);
+    if (!w->secured && plen) {      /* a password meant for the real network: maybe an open copy with its name */
+        SecureZeroMemory(pw, sizeof(pw));
+        _snwprintf_s(st, _countof(st), _TRUNCATE, L"'%s' is an open network without a password. Not connected: choose the secured one, or clear the password.", w->name);
+        NSetText(IDC_N_WIFISTATUS, st);
+        return;
+    }
     if (w->secured) {
-        BOOL hexKey = plen == 64;
+        BOOL hexKey = plen == 64 && w->auth == DOT11_AUTH_ALGO_RSNA_PSK;      /* WPA3 has no raw key */
         for (i = 0; hexKey && i < 64; i++) hexKey = iswxdigit(pw[i]) != 0;
         if (!hexKey && (plen < 8 || plen > 63)) { NSetText(IDC_N_WIFISTATUS, L"The Wi-Fi password must have 8 to 63 characters."); SecureZeroMemory(pw, sizeof(pw)); return; }
     }
@@ -1286,7 +1366,7 @@ static void WifiConnect(void)
     SecureZeroMemory(xml, sizeof(xml));
     SecureZeroMemory(pw, sizeof(pw));
     Log(L"network: Wi-Fi connect '%s' (%s/%s, temporary profile) -> rc=%lu", w->name, auth, enc, rc);
-    if (rc == ERROR_SUCCESS) { _snwprintf_s(st, _countof(st), _TRUNCATE, L"Connecting to '%s'...", w->name); SetWindowTextW(NCtl(IDC_N_PW), L""); }
+    if (rc == ERROR_SUCCESS) { _snwprintf_s(st, _countof(st), _TRUNCATE, L"Connecting to '%s'...", w->name); UiWipeEdit(NCtl(IDC_N_PW)); }
     else _snwprintf_s(st, _countof(st), _TRUNCATE, L"Could not start the connection to '%s' (error %lu).", w->name, rc);
     NSetText(IDC_N_WIFISTATUS, st);
 }
@@ -1435,7 +1515,9 @@ static void NAdapterCmd(int cmd)
             size_t cb = (wcslen(ip) + 1) * sizeof(wchar_t);
             HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, cb);
             EmptyClipboard();
-            if (g) { memcpy(GlobalLock(g), ip, cb); GlobalUnlock(g); if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g); }
+            void *gp = g ? GlobalLock(g) : NULL;
+            if (gp) { memcpy(gp, ip, cb); GlobalUnlock(g); }
+            if (g && (!gp || !SetClipboardData(CF_UNICODETEXT, g))) GlobalFree(g);
             CloseClipboard();
         }
         return;
@@ -1455,6 +1537,21 @@ static void NAdapterCmd(int cmd)
     N.inProps = FALSE;
     N.adSig[0] = 0;
     NRefresh(FALSE);
+}
+
+static BOOL CALLBACK NSetFont(HWND c, LPARAM f) { SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE); return TRUE; }
+
+/* fonts for the scale N.s, on all controls; the old ones are deleted after no control uses them any more */
+static void NFonts(void)
+{
+    HFONT f = N.font, b = N.fontBold;
+    N.font = CreateFontW(-NS(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    N.fontBold = CreateFontW(-NS(15), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    EnumChildWindows(N.hwnd, NSetFont, (LPARAM)N.font);
+    SendMessageW(NCtl(IDC_N_STATUS), WM_SETFONT, (WPARAM)N.fontBold, TRUE);
+    SendMessageW(NCtl(IDC_N_WIFIHDR), WM_SETFONT, (WPARAM)N.fontBold, TRUE);
+    if (f) DeleteObject(f);
+    if (b) DeleteObject(b);
 }
 
 static LRESULT CALLBACK NetProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -1551,6 +1648,7 @@ static LRESULT CALLBACK NetProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
         N.s = HIWORD(wp) / 96.0;
+        NFonts();
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
@@ -1559,14 +1657,13 @@ static LRESULT CALLBACK NetProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_DESTROY:
         KillTimer(h, 1);
+        UiWipeEdit(NCtl(IDC_N_PW));
         if (N.wh) WifiClose();
         PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
 }
-
-static BOOL CALLBACK NSetFont(HWND c, LPARAM f) { SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE); return TRUE; }
 
 int NetWindow(const wchar_t *uri)
 {
@@ -1625,8 +1722,6 @@ int NetWindow(const wchar_t *uri)
     if (!N.hwnd) { Log(L"network: CreateWindow failed err=%lu", GetLastError()); return 1; }
     N.s = WindowDpi(N.hwnd) / 96.0;
     SetWindowPos(N.hwnd, NULL, 0, 0, NS(640), NS(680), SWP_NOMOVE | SWP_NOZORDER);
-    N.font = CreateFontW(-NS(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    N.fontBold = CreateFontW(-NS(15), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     for (i = 0; i < _countof(ctl); i++)
         CreateWindowExW(0, ctl[i].cls, ctl[i].text, WS_CHILD | WS_VISIBLE | ctl[i].style, 0, 0, 10, 10, N.hwnd, (HMENU)(INT_PTR)ctl[i].id, N.hi, NULL);
     N.list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
@@ -1651,9 +1746,8 @@ int NetWindow(const wchar_t *uri)
     col.cx = 60; col.pszText = L"Signal"; ListView_InsertColumn(N.list, 1, &col);
     col.cx = 150; col.pszText = L"Security"; ListView_InsertColumn(N.list, 2, &col);
     col.cx = 80; col.pszText = L"State"; ListView_InsertColumn(N.list, 3, &col);
-    EnumChildWindows(N.hwnd, NSetFont, (LPARAM)N.font);
-    SendMessageW(NCtl(IDC_N_STATUS), WM_SETFONT, (WPARAM)N.fontBold, TRUE);
-    SendMessageW(NCtl(IDC_N_WIFIHDR), WM_SETFONT, (WPARAM)N.fontBold, TRUE);
+    NFonts();
+    SendMessageW(NCtl(IDC_N_PW), EM_LIMITTEXT, 64, 0);
     NLayout();
     NRefresh(TRUE);
     GetWindowRect(N.hwnd, &rc);

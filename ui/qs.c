@@ -36,7 +36,8 @@ static struct {
     HFONT font, smallf, bold;
     int W, H;
     RECT tile[NTILES], netMore, briRow, briTrack, volRow, volIcon, volTrack, volMore, foot, dev[MAXDEV];
-    int hot, drag;                 /* hit under the mouse, slider being dragged */
+    int hot, drag, downHit;        /* hit under the mouse, slider being dragged, where the button went down */
+    BOOL noOsk;                    /* say it after the window is gone */
     int net;                       /* NetQuickState */
     HANDLE netOp;                  /* "net on/off" started from the tile */
     int vol; BOOL muted;
@@ -369,9 +370,9 @@ static void Action(int hit)
         wchar_t osk[MAX_PATH];
         GetSystemDirectoryW(osk, MAX_PATH);
         wcscat_s(osk, MAX_PATH, L"\\osk.exe");
-        CloseQuick();
-        if (GetFileAttributesW(osk) == INVALID_FILE_ATTRIBUTES) Message(L"The on-screen keyboard (osk.exe) is not in this image.");
+        if (GetFileAttributesW(osk) == INVALID_FILE_ATTRIBUTES) Q.noOsk = TRUE;     /* a message box now would close with this window (WM_QUIT) */
         else UiRun(osk, NULL);
+        CloseQuick();
         return;
     }
     case H_TILE + 4: UiRunSelf(L"datetime"); CloseQuick(); return;
@@ -417,15 +418,27 @@ static LRESULT CALLBACK QsProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = Hit(p);
+        Q.downHit = hit;
         if (hit == H_VOL || hit == H_BRI) { Q.drag = hit; SetCapture(h); SetSlider(hit, p.x); }
         return 0;
     }
     case WM_LBUTTONUP: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         if (Q.drag) { Q.drag = 0; ReleaseCapture(); InvalidateRect(h, NULL, FALSE); return 0; }
-        Action(Hit(p));
+        {
+            int hit = Hit(p), down = Q.downHit;
+            Q.downHit = H_NONE;
+            if (hit == down) Action(hit);
+        }
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if (Q.drag) {
+            Q.drag = 0;
+            InvalidateRect(h, NULL, FALSE);
+            if (GetForegroundWindow() != h) PostMessageW(h, WM_CLOSE, 0, 0);    /* deactivated during the drag */
+        }
+        return 0;
     case WM_MOUSEWHEEL: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int d = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 2 : -2;
@@ -503,14 +516,19 @@ int QuickSettings(void)
     SetTimer(Q.hwnd, 1, 1000, NULL);
     Q.briEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     Q.briProbing = TRUE;
-    Q.briThread = CreateThread(NULL, 0, BriWorker, NULL, 0, NULL);
+    Q.briThread = Q.briEvent ? CreateThread(NULL, 0, BriWorker, NULL, 0, NULL) : NULL;
     Log(L"quick: open (net=%d vol=%d)", Q.net, Q.vol);
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 done:
     Q.hwnd = NULL;
     InterlockedExchange(&Q.briQuit, 1);
     if (Q.briEvent) SetEvent(Q.briEvent);
-    if (Q.briThread) { WaitForSingleObject(Q.briThread, 3000); CloseHandle(Q.briThread); }
+    if (Q.briThread) {
+        if (WaitForSingleObject(Q.briThread, 3000) != WAIT_OBJECT_0) Q.briEvent = NULL;     /* still in a slow DDC call: it keeps the event */
+        CloseHandle(Q.briThread);
+    }
+    if (Q.briEvent) CloseHandle(Q.briEvent);
+    if (Q.noOsk) Message(L"The on-screen keyboard (osk.exe) is not in this image.");
     if (Q.netOp) CloseHandle(Q.netOp);
     if (Q.font) DeleteObject(Q.font);
     if (Q.smallf) DeleteObject(Q.smallf);

@@ -13,6 +13,7 @@
  * longer part of Windows 11. Per-monitor DPI aware: the capture is in physical pixels.
  */
 #include "shellui.h"
+#include "../common/bootstick.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
@@ -30,7 +31,7 @@
 #define IDC_CLOSE 405
 #define WM_APP_SNIP (WM_APP + 1)
 
-/* GDI+ flat API (gdiplus.dll, part of Windows): only what saving needs */
+/* GDI+ flat API (gdiplus.dll, part of Windows, loaded on the first save): only what saving needs */
 typedef struct { UINT32 GdiplusVersion; void *DebugEventCallback; BOOL SuppressBackgroundThread; BOOL SuppressExternalCodecs; } GpStartupInput;
 int WINAPI GdiplusStartup(ULONG_PTR *token, const GpStartupInput *input, void *output);
 void WINAPI GdiplusShutdown(ULONG_PTR token);
@@ -48,7 +49,7 @@ static struct {
     HBITMAP shot, dim;        /* frozen screen, and the same darkened */
     int vx, vy, vw, vh;       /* virtual screen */
     POINT a, b;               /* drag start / current, client coordinates */
-    BOOL dragging, done, full;
+    BOOL down, dragging, done, full;
     RECT result;              /* selected area, client coordinates */
 } S;
 
@@ -59,6 +60,7 @@ static struct {
     HBITMAP img;              /* the last snip */
     int iw, ih;
     double s;
+    BOOL busy;                /* a selection or a dialog runs its own message loop */
 } T;
 
 static int TS(double v) { return (int)(v * T.s + 0.5); }
@@ -84,7 +86,7 @@ static HBITMAP CopyArea(HBITMAP src, int x, int y, int w, int h)
 static BOOL Capture(void)
 {
     HDC screen = GetDC(NULL), m = CreateCompatibleDC(screen), m2, b;
-    HGDIOBJ o, ob;
+    HGDIOBJ o, o2, ob;
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 110, 0 };
     HBITMAP one;
     RECT r = { 0, 0, 0, 0 };
@@ -110,15 +112,25 @@ static BOOL Capture(void)
         return FALSE;
     }
     m2 = CreateCompatibleDC(screen);
-    SelectObject(m2, S.dim);
-    BitBlt(m2, 0, 0, S.vw, S.vh, m, 0, 0, SRCCOPY);
     b = CreateCompatibleDC(screen);                       /* darken: a black layer at ~43 % */
     one = CreateCompatibleBitmap(screen, 1, 1);
+    if (!m2 || !b || !one) {
+        Log(L"snip: no memory DC (err=%lu)", GetLastError());
+        if (one) DeleteObject(one);
+        if (b) DeleteDC(b);
+        if (m2) DeleteDC(m2);
+        SelectObject(m, o); DeleteDC(m); ReleaseDC(NULL, screen);
+        DeleteObject(S.shot); DeleteObject(S.dim);
+        S.shot = S.dim = NULL;
+        return FALSE;
+    }
+    o2 = SelectObject(m2, S.dim);
+    BitBlt(m2, 0, 0, S.vw, S.vh, m, 0, 0, SRCCOPY);
     ob = SelectObject(b, one);
     SetRect(&r, 0, 0, 1, 1); FillRect(b, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
     AlphaBlend(m2, 0, 0, S.vw, S.vh, b, 0, 0, 1, 1, bf);
     SelectObject(b, ob); DeleteObject(one); DeleteDC(b);
-    DeleteDC(m2);
+    SelectObject(m2, o2); DeleteDC(m2);
     SelectObject(m, o); DeleteDC(m); ReleaseDC(NULL, screen);
     return TRUE;
 }
@@ -140,28 +152,30 @@ static void MonitorUnderPoint(POINT client, RECT *out)
 static void PaintOverlay(HWND h)
 {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(h, &ps), mem = CreateCompatibleDC(dc), back = CreateCompatibleDC(dc);
-    HBITMAP buf = CreateCompatibleBitmap(dc, S.vw, S.vh);
-    HGDIOBJ ob = SelectObject(back, buf), om = SelectObject(mem, S.dim);
+    HDC dc = BeginPaint(h, &ps), mem = dc ? CreateCompatibleDC(dc) : NULL;
+    HGDIOBJ om;
     RECT r = { 0, 0, 0, 0 };
     BOOL show = FALSE;
-    BitBlt(back, 0, 0, S.vw, S.vh, mem, 0, 0, SRCCOPY);
+    /* every pixel is copied once from one of the two pictures: no third full-screen bitmap needed against flicker */
+    if (!mem) { EndPaint(h, &ps); return; }
+    om = SelectObject(mem, S.dim);
     if (S.full) {                                        /* full-screen mode: the monitor under the mouse lights up */
         POINT c; GetCursorPos(&c); c.x -= S.vx; c.y -= S.vy;
         MonitorUnderPoint(c, &r); show = TRUE;
     } else if (S.dragging) { SelRect(&r); show = TRUE; }
+    if (show) ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+    BitBlt(dc, 0, 0, S.vw, S.vh, mem, 0, 0, SRCCOPY);
     if (show) {
         HPEN pen = CreatePen(PS_SOLID, max(1, (int)(WindowDpi(h) / 96)), RGB(0, 120, 215));
         HGDIOBJ op, obr;
+        SelectClipRgn(dc, NULL);
         SelectObject(mem, S.shot);
-        BitBlt(back, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
-        op = SelectObject(back, pen); obr = SelectObject(back, GetStockObject(NULL_BRUSH));
-        Rectangle(back, r.left, r.top, r.right, r.bottom);
-        SelectObject(back, op); SelectObject(back, obr); DeleteObject(pen);
+        BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
+        op = SelectObject(dc, pen); obr = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, r.left, r.top, r.right, r.bottom);
+        SelectObject(dc, op); SelectObject(dc, obr); DeleteObject(pen);
     }
-    BitBlt(dc, 0, 0, S.vw, S.vh, back, 0, 0, SRCCOPY);
-    SelectObject(mem, om); SelectObject(back, ob);
-    DeleteObject(buf); DeleteDC(mem); DeleteDC(back);
+    SelectObject(mem, om); DeleteDC(mem);
     EndPaint(h, &ps);
 }
 
@@ -173,14 +187,20 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     case WM_LBUTTONDOWN:
         S.a.x = S.b.x = (short)LOWORD(lp); S.a.y = S.b.y = (short)HIWORD(lp);
+        S.down = TRUE;
         if (!S.full) { S.dragging = TRUE; SetCapture(h); }
+        return 0;
+    case WM_CAPTURECHANGED:         /* taken away (another window came up): this drag is over */
+        if (S.dragging) { S.dragging = S.down = FALSE; InvalidateRect(h, NULL, FALSE); }
         return 0;
     case WM_MOUSEMOVE:
         if (S.dragging) { S.b.x = (short)LOWORD(lp); S.b.y = (short)HIWORD(lp); InvalidateRect(h, NULL, FALSE); }
         else if (S.full) InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_LBUTTONUP:
-        if (S.dragging) { ReleaseCapture(); S.dragging = FALSE; }
+        if (!S.down) return 0;      /* pressed before the overlay was there */
+        S.down = FALSE;
+        if (S.dragging) { S.dragging = FALSE; ReleaseCapture(); }
         S.b.x = (short)LOWORD(lp); S.b.y = (short)HIWORD(lp);
         SelRect(&S.result);
         if (S.full || S.result.right - S.result.left < 4 || S.result.bottom - S.result.top < 4)
@@ -216,7 +236,10 @@ static HBITMAP RunSelection(BOOL full)
     if (!S.wnd) { Log(L"snip: overlay failed err=%lu", GetLastError()); goto out; }
     ShowWindow(S.wnd, SW_SHOW);
     ForceForeground(S.wnd);
-    while (IsWindow(S.wnd) && GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    while (IsWindow(S.wnd)) {
+        if (GetMessageW(&msg, NULL, 0, 0) <= 0) { PostQuitMessage(0); DestroyWindow(S.wnd); break; }    /* for the outer loop */
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
     if (S.done) {
         int w = S.result.right - S.result.left, h = S.result.bottom - S.result.top;
         area = CopyArea(S.shot, S.result.left, S.result.top, w, h);
@@ -235,11 +258,12 @@ static BOOL ToClipboard(HBITMAP bmp)
 {
     BOOL ok = FALSE;
     BITMAP bm; HBITMAP copy;
-    if (!bmp || !OpenClipboard(T.wnd)) return FALSE;
+    if (!bmp || !GetObjectW(bmp, sizeof(bm), &bm)) return FALSE;
+    copy = CopyArea(bmp, 0, 0, bm.bmWidth, bm.bmHeight);   /* the clipboard owns this copy; made before it is emptied */
+    if (!copy) return FALSE;
+    if (!OpenClipboard(T.wnd)) { DeleteObject(copy); return FALSE; }
     EmptyClipboard();
-    GetObjectW(bmp, sizeof(bm), &bm);
-    copy = CopyArea(bmp, 0, 0, bm.bmWidth, bm.bmHeight);   /* the clipboard owns this copy */
-    if (copy && SetClipboardData(CF_BITMAP, copy)) ok = TRUE; else if (copy) DeleteObject(copy);
+    if (SetClipboardData(CF_BITMAP, copy)) ok = TRUE; else DeleteObject(copy);
     CloseClipboard();
     return ok;
 }
@@ -247,23 +271,14 @@ static BOOL ToClipboard(HBITMAP bmp)
 /* default folder of Save As: <boot stick>\MyPE\Screenshots (drive with the marker MyPE\mype-stick), else the Desktop */
 static void DefaultFolder(wchar_t *dir, size_t cch)
 {
-    wchar_t root[4] = L"C:\\", p[MAX_PATH];
     DWORD drives = GetLogicalDrives();
-    UINT old = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
     int d;
     dir[0] = 0;
     for (d = 2; d < 26 && !dir[0]; d++) {
-        UINT t;
-        if (!(drives & (1u << d)) || d == 'X' - 'A') continue;
-        root[0] = (wchar_t)(L'A' + d);
-        t = GetDriveTypeW(root);
-        if (t != DRIVE_FIXED && t != DRIVE_REMOVABLE) continue;
-        _snwprintf_s(p, MAX_PATH, _TRUNCATE, L"%sMyPE\\mype-stick", root);
-        if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) continue;
-        _snwprintf_s(dir, cch, _TRUNCATE, L"%sMyPE\\Screenshots", root);
-        CreateDirectoryW(dir, NULL);
+        if (!(drives & (1u << d)) || d == 'X' - 'A' || !StickDriveMatches((wchar_t)(L'A' + d), L"MyPE\\mype-stick")) continue;
+        _snwprintf_s(dir, cch, _TRUNCATE, L"%c:\\MyPE\\Screenshots", L'A' + d);
+        if (StickPathPlain(dir)) CreateDirectoryW(dir, NULL); else dir[0] = 0;
     }
-    SetErrorMode(old);
     if (!dir[0] && !SHGetSpecialFolderPathW(NULL, dir, CSIDL_DESKTOPDIRECTORY, TRUE)) wcscpy_s(dir, cch, L"X:\\");
 }
 
@@ -280,14 +295,18 @@ static void SaveAs(void)
     if (!T.img) return;
     DefaultFolder(dir, _countof(dir));
     GetLocalTime(&t);
-    _snwprintf_s(file, _countof(file), _TRUNCATE, L"Screenshot %04u-%02u-%02u %02u%02u%02u.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    _snwprintf_s(file, _countof(file), _TRUNCATE, L"Screenshot %04u-%02u-%02u %02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = T.wnd;
     ofn.lpstrFilter = L"PNG image (*.png)\0*.png\0JPEG image (*.jpg)\0*.jpg\0Bitmap (*.bmp)\0*.bmp\0";
     ofn.nFilterIndex = 1; ofn.lpstrFile = file; ofn.nMaxFile = _countof(file); ofn.lpstrInitialDir = dir;
-    ofn.lpstrDefExt = L"png"; ofn.lpstrTitle = L"Save snip as";
+    ofn.lpstrDefExt = L"png";       /* the dialog adds the extension of the chosen type; without one: PNG */
+    ofn.lpstrTitle = L"Save snip as";
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetSaveFileNameW(&ofn)) { DWORD e = CommDlgExtendedError(); if (e) Log(L"snip: Save dialog failed (0x%lx)", e); return; }
+    T.busy = TRUE;
+    st = GetSaveFileNameW(&ofn);
+    T.busy = FALSE;
+    if (!st) { DWORD e = CommDlgExtendedError(); if (e) Log(L"snip: Save dialog failed (0x%lx)", e); return; }
     /* the encoder follows the extension typed, else the chosen filter */
     ext = wcsrchr(file, L'.');
     kind = (int)ofn.nFilterIndex - 1;
@@ -295,7 +314,8 @@ static void SaveAs(void)
     else if (ext && !_wcsicmp(ext, L".bmp")) kind = 2;
     else if (ext && !_wcsicmp(ext, L".png")) kind = 0;
     if (kind < 0 || kind > 2) kind = 0;
-    if (GdiplusStartup(&token, &in, NULL) != 0) { Message(L"Saving needs GDI+ (gdiplus.dll), which is missing."); return; }
+    /* delay-loaded: a missing DLL must not stop the whole program */
+    if (!LoadLibraryExW(L"gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32) || GdiplusStartup(&token, &in, NULL) != 0) { Message(L"Saving needs GDI+ (gdiplus.dll), which is missing."); return; }
     st = GdipCreateBitmapFromHBITMAP(T.img, NULL, &gimg);
     if (st == 0) st = GdipSaveImageToFile(gimg, file, &s_enc[kind], NULL);
     if (gimg) GdipDisposeImage(gimg);
@@ -350,9 +370,12 @@ static void NewSnip(void)
 {
     BOOL full = SendMessageW(T.cMode, CB_GETCURSEL, 0, 0) == 1;
     HBITMAP area;
+    if (T.busy) { Log(L"snip: a selection or the Save dialog is open - ignored"); return; }
+    T.busy = TRUE;
     ShowWindow(T.wnd, SW_HIDE);
     Sleep(250);                                           /* let the screen repaint without the tool window */
     area = RunSelection(full);
+    T.busy = FALSE;
     if (area) {
         BITMAP bm;
         if (T.img) DeleteObject(T.img);
@@ -370,12 +393,13 @@ static void NewSnip(void)
 static void PaintTool(HWND h)
 {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(h, &ps);
-    if (T.img) {
-        RECT cr; HDC mem = CreateCompatibleDC(dc); HGDIOBJ o = SelectObject(mem, T.img);
-        int top = TS(44), pad = TS(8), vw, vh;
-        GetClientRect(h, &cr);
-        vw = cr.right - 2 * pad; vh = cr.bottom - top - pad;
+    HDC dc = BeginPaint(h, &ps), mem = NULL;
+    RECT cr;
+    int top = TS(44), pad = TS(8), vw, vh;
+    GetClientRect(h, &cr);
+    vw = cr.right - 2 * pad; vh = cr.bottom - top - pad;
+    if (T.img && vw > 0 && vh > 0 && T.iw > 0 && T.ih > 0 && (mem = CreateCompatibleDC(dc)) != NULL) {
+        HGDIOBJ o = SelectObject(mem, T.img);
         if ((double)T.iw / T.ih > (double)vw / vh) vh = (int)((double)vw * T.ih / T.iw); else vw = (int)((double)vh * T.iw / T.ih);
         SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, NULL);
         StretchBlt(dc, (cr.right - vw) / 2, top, vw, vh, mem, 0, 0, T.iw, T.ih, SRCCOPY);
@@ -390,7 +414,7 @@ static LRESULT CALLBACK ToolProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDC_NEW: NewSnip(); break;
-        case IDC_SAVE: SaveAs(); break;
+        case IDC_SAVE: if (!T.busy) SaveAs(); break;
         case IDC_COPY: if (T.img) Log(L"snip: copy %s", ToClipboard(T.img) ? L"ok" : L"FAILED"); break;
         case IDC_CLOSE: DestroyWindow(h); break;
         }

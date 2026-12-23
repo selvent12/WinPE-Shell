@@ -51,6 +51,7 @@ static void CalLayout(const RECT *work)
                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     SendMessageW(C.month, WM_SETFONT, (WPARAM)C.font, TRUE);
     SendMessageW(C.text, WM_SETFONT, (WPARAM)C.big, TRUE);
+    SendMessageW(C.link, WM_SETFONT, (WPARAM)C.font, TRUE);
     if (oldF) DeleteObject(oldF);
     if (oldB) DeleteObject(oldB);
     SendMessageW(C.month, MCM_GETMINREQRECT, 0, (LPARAM)&mc);
@@ -61,7 +62,6 @@ static void CalLayout(const RECT *work)
     MoveWindow(C.text, pad, pad, w - 2 * pad, textH, FALSE);
     MoveWindow(C.month, (w - (mc.right - mc.left)) / 2, 2 * pad + textH, mc.right - mc.left, mc.bottom - mc.top, FALSE);
     MoveWindow(C.link, pad, h - pad - CS(22), w - 2 * pad, CS(22), FALSE);
-    SendMessageW(C.link, WM_SETFONT, (WPARAM)C.font, TRUE);
     x = work->right - w - CS(12); y = work->bottom - h - CS(12);
     if (x < work->left) x = work->left;
     if (y < work->top) y = work->top;
@@ -121,7 +121,7 @@ int CalendarWindow(void)
         CloseHandle(mutex);
         return 0;
     }
-    icc.dwSize = sizeof(icc); icc.dwICC = ICC_DATE_CLASSES | ICC_STANDARD_CLASSES;
+    icc.dwSize = sizeof(icc); icc.dwICC = ICC_DATE_CLASSES;     /* comctl32 v5 rejects the v6-only ICC_STANDARD_CLASSES */
     InitCommonControlsEx(&icc);
     ZeroMemory(&C, sizeof(C)); C.s = 1.0;
     ZeroMemory(&wc, sizeof(wc));

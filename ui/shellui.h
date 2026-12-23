@@ -64,6 +64,8 @@ BOOL UiCtlColor(UINT msg, WPARAM wp, LPARAM lp, LRESULT *res);
 void UiDarkWindow(HWND h);
 void UiDarkButton(HWND b);
 BOOL UiStickFile(const wchar_t *name, wchar_t *path, size_t cch);
+HBITMAP UiIconMask(int w, int h);
+void UiWipeEdit(HWND edit);
 int PersonalizeWindow(int argc, wchar_t **argv);
 int PersonalizeApplySaved(void);
 int OpenWithWindow(int argc, wchar_t **argv);
