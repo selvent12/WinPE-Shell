@@ -45,6 +45,8 @@ static struct {
     BOOL syncOk;
 } D;
 
+static volatile LONG s_quit;       /* window closed: the sync gives up and no longer sets the clock */
+
 static int DS(double v) { return (int)(v * D.s + 0.5); }
 
 static BOOL Privilege(const wchar_t *name)
@@ -80,25 +82,24 @@ static BOOL SntpSync(const wchar_t *server, LONGLONG *offsetMs, wchar_t *err, si
     WSADATA wd;
     ADDRINFOW hints, *res = NULL, *ai;
     BOOL ok = FALSE;
-    int rc;
+    int rc, nai = 0;
     err[0] = 0;
     if (WSAStartup(MAKEWORD(2, 2), &wd)) { wcsncpy_s(err, cch, L"Winsock is not available.", _TRUNCATE); return FALSE; }
     ZeroMemory(&hints, sizeof(hints));
     hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM; hints.ai_protocol = IPPROTO_UDP;
     rc = GetAddrInfoW(server, L"123", &hints, &res);
     if (rc || !res) { _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' was not found (DNS error %d). Is the network on?", server, rc); WSACleanup(); return FALSE; }
-    for (ai = res; ai && !ok; ai = ai->ai_next) {
+    for (ai = res; ai && !ok && !s_quit && nai < 4; ai = ai->ai_next, nai++) {
         SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        BYTE pkt[48];
-        DWORD to = 3000;
+        BYTE pkt[256];      /* an answer may carry extension fields / a MAC after the 48 bytes */
         int tries;
         if (s == INVALID_SOCKET) continue;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof(to));
         /* connected: datagrams from any other address are dropped by the stack */
         if (connect(s, ai->ai_addr, (int)ai->ai_addrlen)) { closesocket(s); continue; }
-        for (tries = 0; tries < 2 && !ok; tries++) {
-            ULONGLONG t0, t1, t2, t3;
-            LONGLONG off;
+        for (tries = 0; tries < 2 && !ok && !s_quit; tries++) {
+            ULONGLONG t0, t1, t2, t3 = 0, start;
+            LONGLONG off, rtt;
+            BOOL got = FALSE;
             BYTE nonce[8];
             unsigned int r1 = 0, r2 = 0;
             static const BYTE zero[8] = { 0 };
@@ -110,21 +111,39 @@ static BOOL SntpSync(const wchar_t *server, LONGLONG *offsetMs, wchar_t *err, si
             memcpy(pkt + 40, nonce, 8);
             t0 = NowFt();
             if (send(s, (const char *)pkt, 48, 0) != 48) break;
-            if (recv(s, (char *)pkt, 48, 0) < 48) { _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' did not answer (UDP port 123).", server); continue; }
-            t3 = NowFt();
-            if (memcmp(pkt + 24, nonce, 8)) { _snwprintf_s(err, cch, _TRUNCATE, L"The answer of '%s' does not belong to the request (ignored).", server); continue; }
-            if ((pkt[0] & 7) != 4 || (pkt[0] >> 6) == 3 || pkt[1] == 0 || pkt[1] > 15 || !memcmp(pkt + 32, zero, 8) || !memcmp(pkt + 40, zero, 8)) {
+            /* up to 3 s; an answer without our nonce (late, for the request before, or forged) is skipped */
+            start = GetTickCount64();
+            for (;;) {
+                ULONGLONG gone = GetTickCount64() - start;
+                DWORD to;
+                int n;
+                if (gone >= 3000) break;
+                to = (DWORD)(3000 - gone);
+                setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof(to));
+                n = recv(s, (char *)pkt, sizeof(pkt), 0);
+                t3 = NowFt();
+                if (n == SOCKET_ERROR) break;
+                if (n >= 48 && !memcmp(pkt + 24, nonce, 8)) { got = TRUE; break; }
+            }
+            if (!got) { _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' did not answer (UDP port 123).", server); continue; }
+            if ((pkt[0] & 7) != 4 || ((pkt[0] >> 3) & 7) < 3 || ((pkt[0] >> 3) & 7) > 4 || (pkt[0] >> 6) == 3 || pkt[1] == 0 || pkt[1] > 15 || !memcmp(pkt + 32, zero, 8) || !memcmp(pkt + 40, zero, 8)) {
                 _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' sent an invalid or unsynchronized answer (stratum %u).", server, pkt[1]);
                 continue;
             }
             t1 = NtpToFt(pkt + 32); t2 = NtpToFt(pkt + 40);
+            rtt = (LONGLONG)(t3 - t0) - (LONGLONG)(t2 - t1);
+            if (t2 < t1 || rtt < -1000000 || rtt > 50000000) {      /* -0.1 s (clock granularity) .. 5 s */
+                _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' sent times that cannot be right (ignored).", server);
+                continue;
+            }
             off = ((LONGLONG)(t1 - t0) + (LONGLONG)(t2 - t3)) / 2;
             {
                 ULONGLONG n = NowFt() + off;
                 FILETIME f;
                 SYSTEMTIME st;
                 f.dwLowDateTime = (DWORD)n; f.dwHighDateTime = (DWORD)(n >> 32);
-                FileTimeToSystemTime(&f, &st);
+                if (s_quit) break;
+                if (!FileTimeToSystemTime(&f, &st)) { _snwprintf_s(err, cch, _TRUNCATE, L"The time server '%s' sent a time that cannot be right (ignored).", server); break; }
                 Privilege(SE_SYSTEMTIME_NAME);
                 if (!SetSystemTime(&st)) { _snwprintf_s(err, cch, _TRUNCATE, L"The clock could not be set (error %lu).", GetLastError()); break; }
             }
@@ -188,6 +207,11 @@ static BOOL TzSet(const DYNAMIC_TIME_ZONE_INFORMATION *z, BOOL dst)
     DYNAMIC_TIME_ZONE_INFORMATION t = *z;
     BOOL ok;
     t.DynamicDaylightTimeDisabled = !dst;
+    if (!dst) {     /* the flag alone only stops the yearly changes of the rules: no transition dates = no daylight saving */
+        ZeroMemory(&t.StandardDate, sizeof(t.StandardDate));
+        ZeroMemory(&t.DaylightDate, sizeof(t.DaylightDate));
+        t.DaylightBias = 0;
+    }
     Privilege(SE_TIME_ZONE_NAME);
     ok = SetDynamicTimeZoneInformation(&t);
     Log(L"datetime: time zone %s (daylight saving %s) -> %s (err %lu)", t.TimeZoneKeyName, dst ? L"automatic" : L"off", ok ? L"ok" : L"FAILED", ok ? 0 : GetLastError());
@@ -236,6 +260,7 @@ static void SaveStick(void)
 {
     wchar_t ini[MAX_PATH], dir[MAX_PATH], srv[128];
     int sel = (int)SendDlgItemMessageW(D.hwnd, IDD_TZ, CB_GETCURSEL, 0, 0);
+    BOOL ok = TRUE;
     if (IsDlgButtonChecked(D.hwnd, IDD_KEEP) != BST_CHECKED) return;
     if (!UiStickFile(L"datetime.ini", ini, _countof(ini))) {
         MessageBoxW(D.hwnd, L"The boot stick (a drive with MyPE\\mype-stick) was not found.", L"Date & time", MB_OK | MB_ICONWARNING);
@@ -245,10 +270,16 @@ static void SaveStick(void)
     wcsncpy_s(dir, _countof(dir), ini, _TRUNCATE);
     *wcsrchr(dir, L'\\') = 0;
     CreateDirectoryW(dir, NULL);
-    if (sel >= 0 && sel < D.nTz) WritePrivateProfileStringW(L"datetime", L"timeZone", D.tz[sel].dtzi.TimeZoneKeyName, ini);
-    WritePrivateProfileStringW(L"datetime", L"daylightSaving", IsDlgButtonChecked(D.hwnd, IDD_DST) == BST_CHECKED ? L"1" : L"0", ini);
+    if (sel >= 0 && sel < D.nTz) ok = WritePrivateProfileStringW(L"datetime", L"timeZone", D.tz[sel].dtzi.TimeZoneKeyName, ini);
+    if (ok) ok = WritePrivateProfileStringW(L"datetime", L"daylightSaving", IsDlgButtonChecked(D.hwnd, IDD_DST) == BST_CHECKED ? L"1" : L"0", ini);
     GetDlgItemTextW(D.hwnd, IDD_SERVER, srv, _countof(srv));
-    WritePrivateProfileStringW(L"datetime", L"server", srv, ini);
+    if (ok) ok = WritePrivateProfileStringW(L"datetime", L"server", srv, ini);
+    if (!ok) {
+        DWORD e = GetLastError();
+        Log(L"datetime: write %s FAILED err=%lu", ini, e);
+        MessageBoxW(D.hwnd, L"The settings could not be written to the boot stick (full or write-protected?).", L"Date & time", MB_OK | MB_ICONWARNING);
+        return;
+    }
     WritePrivateProfileStringW(NULL, NULL, NULL, ini);
     Log(L"datetime: settings kept in %s", ini);
 }
@@ -289,8 +320,8 @@ static LRESULT CALLBACK DtProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         if (id == IDD_SET) {
             SYSTEMTIME d, t;
-            DateTime_GetSystemtime(GetDlgItem(h, IDD_DATE), &d);
-            DateTime_GetSystemtime(GetDlgItem(h, IDD_TIME), &t);
+            if (DateTime_GetSystemtime(GetDlgItem(h, IDD_DATE), &d) != GDT_VALID ||
+                DateTime_GetSystemtime(GetDlgItem(h, IDD_TIME), &t) != GDT_VALID) return 0;
             d.wHour = t.wHour; d.wMinute = t.wMinute; d.wSecond = t.wSecond; d.wMilliseconds = 0;
             Privilege(SE_SYSTEMTIME_NAME);
             if (SetLocalTime(&d)) { SetLocalTime(&d); /* twice: the first call may cross a daylight saving change */ Log(L"datetime: set by hand to %04u-%02u-%02u %02u:%02u:%02u", d.wYear, d.wMonth, d.wDay, d.wHour, d.wMinute, d.wSecond); }
@@ -415,6 +446,7 @@ int DateTimeWindow(int argc, wchar_t **argv)
         DispatchMessageW(&msg);
     }
     D.hwnd = NULL;
+    InterlockedExchange(&s_quit, 1);
     if (D.worker) { WaitForSingleObject(D.worker, 8000); CloseHandle(D.worker); }
     free(D.tz);
     if (D.font) DeleteObject(D.font);

@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2005 Martin Fuchs
  *
@@ -98,9 +99,8 @@ void SSOThread::UnloadSSO()
     // Go through each element of the array and stop it...
     while (!_ssoIconList.empty())
     {
-        if (_ssoIconList.back()->Exec(&CGID_ShellServiceObject, OLECMDID_SAVE,
-            OLECMDEXECOPT_DODEFAULT, NULL, NULL) == S_OK)
-            _ssoIconList.back()->Release();
+        _ssoIconList.back()->Exec(&CGID_ShellServiceObject, OLECMDID_SAVE, OLECMDEXECOPT_DODEFAULT, NULL, NULL);
+        _ssoIconList.back()->Release();
         _ssoIconList.pop_back();
     }
 }
@@ -113,8 +113,9 @@ int SSOThread::Run()
 
     if (!_ssoIconList.empty()) {
         MSG msg;
+        bool quit = false;
 
-        while (_alive) {
+        while (_alive && !quit) {
             if (MsgWaitForMultipleObjects(1, &_evtFinish, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 0)
                 break;  // _evtFinish has been set.
 
@@ -122,8 +123,10 @@ int SSOThread::Run()
                 if (!PeekMessage(&msg, 0, 0, 0, PM_REMOVE))
                     break;
 
-                if (msg.message == WM_QUIT)
+                if (msg.message == WM_QUIT) {
+                    quit = true;
                     break;
+                }
 
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);

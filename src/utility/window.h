@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -911,9 +912,9 @@ struct ToolTip : public WindowHandle {
 };
 
 
-inline int ListView_GetItemData(HWND list_ctrl, int idx)
+inline LPARAM ListView_GetItemData(HWND list_ctrl, int idx)
 {
-    LV_ITEM item;
+    LV_ITEM item = {0};
 
     item.mask = LVIF_PARAM;
     item.iItem = idx;
@@ -921,7 +922,7 @@ inline int ListView_GetItemData(HWND list_ctrl, int idx)
     if (!ListView_GetItem(list_ctrl, &item))
         return 0;
 
-    return (int)item.lParam;
+    return item.lParam;
 }
 
 inline int ListView_FindItemPara(HWND list_ctrl, LPARAM param)

@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -35,9 +36,17 @@
 #include "win11style.h"
 
 
+/// counts up for the lifetime of the object, also when an exception leaves the block
+struct BusyScope {
+    BusyScope(int &counter) : _counter(counter) {++_counter;}
+    ~BusyScope() {--_counter;}
+    int &_counter;
+};
+
 QuickLaunchEntry::QuickLaunchEntry()
 {
     _hbmp = 0;
+    _entry = NULL;
 }
 
 QuickLaunchMap::~QuickLaunchMap()
@@ -59,6 +68,7 @@ QuickLaunchBar::QuickLaunchBar(HWND hwnd)
     _next_id = IDC_FIRST_QUICK_ID;
     _btn_dist = 20;
     _size = 0;
+    _busy = 0;
     _dir_time.dwLowDateTime = _dir_time.dwHighDateTime = 0;
 
     HWND hwndToolTip = (HWND) SendMessage(hwnd, TB_GETTOOLTIPS, 0, 0);
@@ -151,6 +161,8 @@ DWORD QuickLaunchBar::DropCb(void *ctx, IDataObject *data, DWORD, POINTL)
 
 QuickLaunchBar::~QuickLaunchBar()
 {
+    for (HBITMAP hbmp : _old_bitmaps)
+        DeleteObject(hbmp);
     delete _dir;
 }
 
@@ -180,7 +192,10 @@ HWND QuickLaunchBar::Create(HWND hwndParent)
 
 void QuickLaunchBar::ReloadShortcuts()
 {
+    if (_busy)      // the next timer tick tries again
+        return;
     int cnt = 0;
+    const bool first = !_dir_time.dwLowDateTime && !_dir_time.dwHighDateTime;
     static ShellDirectory *shelldir = NULL;
     try {
         static TCHAR path[MAX_PATH];
@@ -231,11 +246,16 @@ void QuickLaunchBar::ReloadShortcuts()
         cnt = 0;
     }
 
-    if (_entries.size() == cnt + (JCFG_NOSHOWDESKTOP() ? 1 : 2)) {     // + the fixed buttons (AddShortcuts)
+    // The first call only finds what AddShortcuts has just shown. Later the content has changed, also when the number of
+    // shortcuts is the same (one renamed, or replaced by another).
+    if (first && _entries.size() == cnt + (JCFG_NOSHOWDESKTOP() ? 1 : 2)) {     // + the fixed buttons (AddShortcuts)
         return;
     }
 
     _next_id = IDC_FIRST_QUICK_ID;
+    for (QuickLaunchMap::iterator it = _entries.begin(); it != _entries.end(); ++it)
+        if (it->second._hbmp)
+            _old_bitmaps.push_back(it->second._hbmp);
     _entries.clear();
     int btns = (int)SendMessage(_hwnd, TB_BUTTONCOUNT, 0, 0);
     int i = 0;
@@ -257,7 +277,7 @@ void QuickLaunchBar::AddShortcuts()
 
         SpecialFolderFSPath app_data(CSIDL_APPDATA, _hwnd); ///@todo perhaps also look into CSIDL_COMMON_APPDATA ?
 
-        _stprintf(path, TEXT("%s\\")QUICKLAUNCH_FOLDER, (LPCTSTR)app_data);
+        _sntprintf_s(path, _countof(path), _TRUNCATE, TEXT("%s\\")QUICKLAUNCH_FOLDER, (LPCTSTR)app_data);
 
         RecursiveCreateDirectory(path);
 
@@ -356,6 +376,9 @@ LRESULT QuickLaunchBar::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
         ReloadShortcuts();
         break;
     }
+    case WM_DESTROY:
+        RevokeDragDrop(_hwnd);      // the drop target has a pointer to this object
+        return super::WndProc(nmsg, wparam, lparam);
     case PM_QL_CUSTOMDRAW:
         return DrawW11Button((LPNMTBCUSTOMDRAW)lparam);
     case PM_GET_WIDTH: {
@@ -399,6 +422,7 @@ LRESULT QuickLaunchBar::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
         }
 
         if (entry) {    // entry is NULL for desktop switch buttons
+            BusyScope busy(_busy);
             HRESULT hr = entry->do_context_menu(_hwnd, screen_pt, _cm_ifs);
 
             if (!SUCCEEDED(hr))
@@ -480,10 +504,11 @@ int QuickLaunchBar::Command(int id, int code)
     CONTEXT("QuickLaunchBar::Command()");
 
     if ((id & ~0xFF) == IDC_FIRST_QUICK_ID) {
-        QuickLaunchEntry &qle = _entries[id];
+        QuickLaunchMap::iterator it = _entries.find(id);
 
-        if (qle._entry) {
-            qle._entry->launch_entry(_hwnd);
+        if (it != _entries.end() && it->second._entry) {
+            BusyScope busy(_busy);
+            it->second._entry->launch_entry(_hwnd);
             return 0;
         }
     }
@@ -498,7 +523,10 @@ int QuickLaunchBar::Notify(int id, NMHDR *pnmh)
         NMTTDISPINFO *ttdi = (NMTTDISPINFO *) pnmh;
 
         int id = (int)ttdi->hdr.idFrom;
-        ttdi->lpszText = _entries[id]._title.str();
+        QuickLaunchMap::iterator it = _entries.find(id);
+        if (it == _entries.end())
+            break;
+        ttdi->lpszText = it->second._title.str();
 #ifdef TTF_DI_SETITEM
         ttdi->uFlags |= TTF_DI_SETITEM;
 #endif

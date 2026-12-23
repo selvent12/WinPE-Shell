@@ -1,3 +1,4 @@
+// Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md.
 #include "json.h"
 #include <stdlib.h>
 #include <string>
@@ -34,18 +35,40 @@ enum StackDepthType {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Helper functions
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// WinPE-Shell (2026-12-23): std::isspace()/isdigit() are undefined for characters above 255, the text here is UTF-16.
+static bool IsSpace(TCHAR c)
+{
+    return c == TEXT(' ') || (c >= TEXT('\t') && c <= TEXT('\r'));
+}
+
+static bool IsDigit(TCHAR c)
+{
+    return c >= TEXT('0') && c <= TEXT('9');
+}
+
 static string_t Trim(const string_t &str)
 {
-    string_t s = str;
+    size_t b = 0, e = str.length();
 
-    // remove white space in front
-    s.erase(s.begin(), std::find_if(s.begin(), s.end(), std::not1(std::ptr_fun<int, int>(std::isspace))));
+    while (b < e && IsSpace(str[b]))
+        ++b;
+    while (e > b && IsSpace(str[e - 1]))
+        --e;
 
-    // remove trailing white space
-    s.erase(std::find_if(s.rbegin(), s.rend(), std::not1(std::ptr_fun<int, int>(std::isspace))).base(), s.end());
-
-    return s;
+    return str.substr(b, e - b);
 }
+
+// WinPE-Shell (2026-12-23): nesting limit, a damaged or hostile file must not exhaust the stack
+#define JSON_MAX_DEPTH 100
+
+struct DepthGuard {
+    DepthGuard()  {++s_depth;}
+    ~DepthGuard() {--s_depth;}
+    bool TooDeep() const {return s_depth > JSON_MAX_DEPTH;}
+    static thread_local int s_depth;
+};
+thread_local int DepthGuard::s_depth = 0;
 
 // Finds the position of the first " character that is NOT preceeded immediately by a \ character.
 // In JSON, \" is valid and has a different meaning than the escaped " character.
@@ -627,9 +650,10 @@ static size_t GetEndOfArrayOrObj(const string_t &str, std::stack<StackDepthType>
     size_t original_count = depth_stack.size();
 
     for (; i < str.length(); i++) {
-        if (str[i] == TEXT('\"')) {
-            if (str[i - 1] != TEXT('\\'))
-                in_quote = !in_quote;
+        if (in_quote && str[i] == TEXT('\\')) {
+            ++i;        // the escaped character; "C:\\" ends with a real quote
+        } else if (str[i] == TEXT('\"')) {
+            in_quote = !in_quote;
         } else if (!in_quote) {
             if (str[i] == TEXT('['))
                 depth_stack.push(InArray);
@@ -646,7 +670,7 @@ static size_t GetEndOfArrayOrObj(const string_t &str, std::stack<StackDepthType>
                 size_t count = depth_stack.size();
                 depth_stack.pop();
                 if (count == original_count)
-                    break;
+                    return i;
             } else if (str[i] == TEXT('}')) {
                 StackDepthType t = depth_stack.top();
                 if (t != InObject) {
@@ -658,12 +682,13 @@ static size_t GetEndOfArrayOrObj(const string_t &str, std::stack<StackDepthType>
                 size_t count = depth_stack.size();
                 depth_stack.pop();
                 if (count == original_count)
-                    break;
+                    return i;
             }
         }
     }
 
-    return i;
+    // never closed
+    return string_t::npos;
 }
 
 static string_t UnescapeJSONString(const string_t &str)
@@ -674,8 +699,8 @@ static string_t UnescapeJSONString(const string_t &str)
         TCHAR c = str[i];
         if ((c == TEXT('\\')) && (i + 1 < str.length())) {
             int skip_ahead = 1;
-            unsigned int hex;
-            string_t hex_str;
+            unsigned int hex = 0;
+            size_t n = 0;
 
             switch (str[i + 1]) {
             case TEXT('"') :  s.push_back(TEXT('\"')); break;
@@ -686,10 +711,18 @@ static string_t UnescapeJSONString(const string_t &str)
             case TEXT('r') :  s.push_back(TEXT('\r')); break;
             case TEXT('b') :  s.push_back(TEXT('\b')); break;
             case TEXT('f') :  s.push_back(TEXT('\f')); break;
-            case TEXT('u') :  skip_ahead = 5;
-                hex_str = str.substr(i + 4, 2);
-                hex = (unsigned int)std::_tcstoul(hex_str.c_str(), nullptr, 16);
-                s.push_back((TCHAR)hex);
+            case TEXT('u') :
+                for (; n < 4 && i + 2 + n < str.length(); n++) {
+                    TCHAR h = str[i + 2 + n];
+                    if (IsDigit(h)) hex = hex * 16 + (h - TEXT('0'));
+                    else if (h >= TEXT('a') && h <= TEXT('f')) hex = hex * 16 + (h - TEXT('a') + 10);
+                    else if (h >= TEXT('A') && h <= TEXT('F')) hex = hex * 16 + (h - TEXT('A') + 10);
+                    else break;
+                }
+                if (n == 4) {
+                    skip_ahead = 5;
+                    s.push_back((TCHAR)hex);
+                }
                 break;
 
             default: break;
@@ -700,14 +733,20 @@ static string_t UnescapeJSONString(const string_t &str)
             s.push_back(c);
     }
 
-    return Trim(s);
+    return s;
 }
 
 static Value DeserializeValue(string_t &str, bool *had_error, std::stack<StackDepthType> &depth_stack)
 {
     Value v;
+    DepthGuard depth;
 
     *had_error = false;
+    if (depth.TooDeep()) {
+        *had_error = true;
+        return Value();
+    }
+
     str = Trim(str);
 
     if (str.length() == 0)
@@ -804,8 +843,8 @@ static Value DeserializeValue(string_t &str, bool *had_error, std::stack<StackDe
                 return Value();
             }
 
-            if (!std::isspace(str[i])) {
-                if (std::isdigit(str[i]))
+            if (!IsSpace(str[i])) {
+                if (IsDigit(str[i]))
                     found_digit = true;
 
                 found_first_valid_char = true;
@@ -878,7 +917,7 @@ static Value DeserializeArray(string_t &str, std::stack<StackDepthType> &depth_s
     str = Trim(str);
 
     // Arrays begin and end with [], so if we don't find one, it's an error
-    if ((str[0] == TEXT('[')) && (str[str.length() - 1] == TEXT(']')))
+    if ((str.length() >= 2) && (str[0] == TEXT('[')) && (str[str.length() - 1] == TEXT(']')))
         str = str.substr(1, str.length() - 2);
     else
         return Value();
@@ -886,11 +925,22 @@ static Value DeserializeArray(string_t &str, std::stack<StackDepthType> &depth_s
     // extract out all values from the array (remember, a value can also be an array or an object)
     while (str.length() > 0) {
         string_t tmp;
+        bool in_quote = false;      // , [ ] { } inside a string are only text
+        bool escaped = false;
 
         size_t i = 0;
         for (; i < str.length(); i++) {
+            bool text = in_quote;
+
+            if (escaped)
+                escaped = false;
+            else if (in_quote && str[i] == TEXT('\\'))
+                escaped = true;
+            else if (str[i] == TEXT('\"'))
+                in_quote = !in_quote;
+
             // If we get to an object or array, parse it:
-            if ((str[i] == TEXT('{')) || (str[i] == TEXT('['))) {
+            if (!text && ((str[i] == TEXT('{')) || (str[i] == TEXT('[')))) {
                 Value v = DeserializeValue(str, &had_error, depth_stack);
                 if (had_error)
                     return Value();
@@ -903,7 +953,7 @@ static Value DeserializeArray(string_t &str, std::stack<StackDepthType> &depth_s
 
             bool terminate_parsing = false;
 
-            if ((str[i] == TEXT(',')) || (str[i] == TEXT(']')))
+            if (!text && ((str[i] == TEXT(',')) || (str[i] == TEXT(']'))))
                 terminate_parsing = true;           // hit the end of a value, parse it in the next block
             else {
                 // keep grabbing chars to build up the value
@@ -936,13 +986,17 @@ static Value DeserializeObj(const string_t &_str, std::stack<StackDepthType> &de
     string_t str = Trim(_str);
 
     // Objects begin and end with {} so if we don't find a pair, it's an error
-    if ((str[0] != TEXT('{')) && (str[str.length() - 1] != TEXT('}')))
+    if ((str.length() < 2) || (str[0] != TEXT('{')) || (str[str.length() - 1] != TEXT('}')))
         return Value();
     else
         str = str.substr(1, str.length() - 2);
 
     // Get all key/value pairs in this object...
     while (str.length() > 0) {
+        // only blanks (or a comma) after the last value: the end
+        if (std::find_if(str.begin(), str.end(), [](TCHAR c) {return !IsSpace(c) && c != TEXT(',');}) == str.end())
+            break;
+
         // Get the key name
         size_t start_quote_idx = GetQuotePos(str);
         size_t end_quote_idx = GetQuotePos(str, start_quote_idx + 1);

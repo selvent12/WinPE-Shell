@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -124,10 +125,22 @@ static UINT GET_NID_uID(NOTIFYICONDATA *pnid)
     return (UINT)uid;
 }
 
+// the first version ends after a tip of 64 characters: no state, no version
+static bool IS_NID_V1_SIZE(DWORD size)
+{
+    return size == PF_NOTIFYICONDATAA_V1_SIZE || size == PF_NOTIFYICONDATAW_V1_SIZE ||
+           size == PF_NOTIFYICONDATAA_V1_SIZE + 16 || size == PF_NOTIFYICONDATAW_V1_SIZE + 16;
+}
+
+static int TipLength(const CHAR *s, int max_len) {return (int)strnlen(s, max_len);}
+static int TipLength(const WCHAR *s, int max_len) {return (int)wcsnlen(s, max_len);}
+
 static UINT GET_NID_uVersion(NOTIFYICONDATA *pnid)
 {
     UINT32 uversion = 0;
     DWORD size = ((NOTIFYICONDATA *)pnid)->cbSize;
+    if (IS_NID_V1_SIZE(size))
+        return 0;
     if (IS_NID_ANSI_SIZE_X86(size)) {
         uversion = ((X86_NOTIFYICONDATAA *)pnid)->UNION_MEMBER(uVersion);
     } else if (IS_NID_UNICODE_SIZE_X86(size)) {
@@ -141,6 +154,8 @@ static UINT GET_NID_uVersion(NOTIFYICONDATA *pnid)
 }
 
 NotifyIconIndex::NotifyIconIndex(NOTIFYICONDATA *pnid)
+    :  _hWnd(0),
+       _uID(0)
 {
     ULONG32 size = ((NOTIFYICONDATA *)pnid)->cbSize;
     if (IS_NID_ANSI_SIZE_X86(size)) {
@@ -204,8 +219,9 @@ bool NotifyInfo::_modify(NID_T *pnid)
 {
     bool changes = false;
 
-    if (_hWnd != (HWND)(LONG_PTR)(LONG)pnid->hWnd || _uID != pnid->uID) {
-        _hWnd = (HWND)(LONG_PTR)(LONG)pnid->hWnd;
+    // INT32 handles are sign extended here, INT64 ones stay complete
+    if (_hWnd != (HWND)(LONG_PTR)pnid->hWnd || _uID != pnid->uID) {
+        _hWnd = (HWND)(LONG_PTR)pnid->hWnd;
         _uID = pnid->uID;
 
         changes = true;
@@ -224,13 +240,13 @@ bool NotifyInfo::_modify(NID_T *pnid)
         if (_hIcon)
             DestroyIcon(_hIcon);
 
-        _hIcon = (HICON) CopyImage((HICON)(LONG_PTR)(LONG)pnid->hIcon, IMAGE_ICON, NOTIFYICON_SIZE, NOTIFYICON_SIZE, 0);
+        _hIcon = (HICON) CopyImage((HICON)(LONG_PTR)pnid->hIcon, IMAGE_ICON, NOTIFYICON_SIZE, NOTIFYICON_SIZE, 0);
 
         changes = true; ///@todo compare icon
     }
 
 #ifdef NIF_STATE    // as of 21.08.2003 missing in MinGW headers
-    if (pnid->uFlags & NIF_STATE) {
+    if ((pnid->uFlags & NIF_STATE) && !IS_NID_V1_SIZE(pnid->cbSize)) {
         DWORD new_state = (_dwState & ~pnid->dwStateMask) | (pnid->dwState & pnid->dwStateMask);
 
         if (_dwState != new_state) {
@@ -242,8 +258,9 @@ bool NotifyInfo::_modify(NID_T *pnid)
 
     // store tool tip text
     if (pnid->uFlags & NIF_TIP) {
-        int max_len = 128;
-        String new_text(pnid->szTip, max_len);
+        // up to the terminator, which may be missing
+        int max_len = IS_NID_V1_SIZE(pnid->cbSize) ? 64 : 128;
+        String new_text(pnid->szTip, TipLength(pnid->szTip, max_len));
 
         //new_text.assign(txt, l);
 
@@ -300,6 +317,24 @@ NotifyArea::~NotifyArea()
     KillTimer(_hwnd, 0);
 
     write_config();
+
+    _sorted_icons.clear();
+    while (!_icon_map.empty())
+        RemoveIcon(_icon_map.begin()->first);
+}
+
+bool NotifyArea::RemoveIcon(const NotifyIconIndex &idx)
+{
+    NotifyIconMap::iterator found = _icon_map.find(idx);
+
+    if (found == _icon_map.end())
+        return false;
+
+    if (found->second._hIcon)
+        DestroyIcon(found->second._hIcon);
+    _icon_map.erase(found);
+
+    return true;
 }
 
 static bool get_hide_clock_from_registry()
@@ -465,6 +500,11 @@ LRESULT NotifyArea::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
 
     case WM_CONTEXTMENU: {
         Point pt(lparam);
+        if (pt.x == -1 && pt.y == -1) {     // opened with the keyboard
+            WindowRect rc(_hwnd);
+            pt.x = rc.left;
+            pt.y = rc.top;
+        }
         POINTS p;
         p.x = (SHORT) pt.x;
         p.y = (SHORT) pt.y;
@@ -479,7 +519,7 @@ LRESULT NotifyArea::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
             }
             CheckMenuItem(menu, ID_SHOW_HIDDEN_ICONS, MF_BYCOMMAND | (_show_hidden ? MF_CHECKED : MF_UNCHECKED));
             CheckMenuItem(menu, ID_SHOW_ICON_BUTTON, MF_BYCOMMAND | (_show_button ? MF_CHECKED : MF_UNCHECKED));
-            menu.TrackPopupMenu(_hwnd, p);
+            menu.PopupContextMenu(_hwnd, p);
         }
         break;
     }
@@ -535,7 +575,9 @@ LRESULT NotifyArea::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
                     nmsg == WM_XBUTTONDOWN ||
 #endif
                     nmsg == WM_RBUTTONDOWN) {
-                    _icon_map[entry]._lastChange = GetTickCount();
+                    NotifyIconMap::iterator it = _icon_map.find(entry);
+                    if (it != _icon_map.end())
+                        it->second._lastChange = GetTickCount();
                 }
 
                 // Notify the message if the owner is still alive
@@ -557,7 +599,7 @@ LRESULT NotifyArea::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
                             return TrayNotifyMessage(_hwnd, entry, nmsg, pt);
                         }
                     }
-                } else if (_icon_map.erase(entry))  // delete icons without valid owner window
+                } else if (RemoveIcon(entry))   // delete icons without valid owner window
                     UpdateIcons();
             } else
                 // handle clicks on notification area button "show hidden icons"
@@ -660,7 +702,9 @@ static bool IsWindowsBatteryIcon(NOTIFYICONDATA *pnid)
 
 LRESULT NotifyArea::ProcessTrayNotification(int notify_code, NOTIFYICONDATA *pnid)
 {
-    bool changes = false;
+    // an unknown structure size: neither the window nor the ID could be read from it
+    if (!IS_NID_UNICODE_SIZE(pnid->cbSize) && !IS_NID_ANSI_SIZE(pnid->cbSize))
+        return FALSE;
 
     switch (notify_code) {
     case NIM_ADD:
@@ -698,11 +742,7 @@ LRESULT NotifyArea::ProcessTrayNotification(int notify_code, NOTIFYICONDATA *pni
     }
     break;
     case NIM_DELETE: {
-        NotifyIconMap::iterator found = _icon_map.find(pnid);
-        if (found != _icon_map.end()) {
-            if (found->second._hIcon)
-                DestroyIcon(found->second._hIcon);
-            _icon_map.erase(found);
+        if (RemoveIcon(pnid)) {
             UpdateIcons();
             return TRUE;
         }
@@ -846,12 +886,14 @@ void NotifyArea::Refresh(bool update)
 {
     // Look for task icons without valid owner window.
     // This is an extended feature missing in MS Windows.
-    for (NotifyIconSet::const_iterator it = _sorted_icons.begin(); it != _sorted_icons.end(); ++it) {
-        const NotifyInfo &entry = *it;
+    // (_icon_map, not _sorted_icons: that one has the visible icons only)
+    for (NotifyIconMap::iterator it = _icon_map.begin(); it != _icon_map.end();) {
+        NotifyIconIndex idx = it->first;
+        ++it;
 
-        if (!IsWindow(entry._hWnd))
-            if (_icon_map.erase(entry)) // delete icons without valid owner window
-                ++update;
+        if (!IsWindow(idx._hWnd))
+            if (RemoveIcon(idx))    // delete icons without valid owner window
+                update = true;
     }
 
     DWORD now = GetTickCount();
@@ -1054,6 +1096,9 @@ TrayNotifyDlg::~TrayNotifyDlg()
 {
     KillTimer(_hwnd, 0);
     unregister_pretranslate(_hwnd);
+    HICON hicon = (HICON)SendMessage(GetDlgItem(_hwnd, IDC_PICTURE), STM_SETICON, 0, 0);
+    if (hicon)
+        DestroyIcon(hicon);
     ImageList_Destroy(_himl);
 }
 
@@ -1064,6 +1109,10 @@ void TrayNotifyDlg::Refresh()
     HiddenWindow hide(_tree_ctrl);
 
     TreeView_DeleteAllItems(_tree_ctrl);
+
+    // the pictures of the old items (every 3 s a new set); the first three are the fixed dots
+    for (int i = ImageList_GetImageCount(_himl); i > 3;)
+        ImageList_Remove(_himl, --i);
 
     TV_INSERTSTRUCT tvi;
 
@@ -1240,7 +1289,10 @@ int TrayNotifyDlg::Command(int id, int code)
                 _pNotifyArea->_show_hidden = _show_hidden_org;
 
                 for (IconStateMap::const_iterator it = _icon_states_org.begin(); it != _icon_states_org.end(); ++it) {
-                    NotifyInfo &info = _pNotifyArea->_icon_map[it->first];
+                    NotifyIconMap::iterator found = _pNotifyArea->_icon_map.find(it->first);
+                    if (found == _pNotifyArea->_icon_map.end())     // gone meanwhile
+                        continue;
+                    NotifyInfo &info = found->second;
 
                     info._mode = it->second.first;
                     info._dwState = it->second.second;
@@ -1302,6 +1354,8 @@ void TrayNotifyDlg::RefreshProperties(const NotifyIconDlgInfo &entry)
     // If we could not find an icon associated with the owner window, try to load one from the owning module.
     if (!hicon && !entry._modulePath.empty()) {
         hicon = ExtractIcon(g_Globals._hInstance, entry._modulePath, 0);
+        if (hicon == (HICON)1)  // not a program or icon file
+            hicon = 0;
 
         if (!hicon) {
             SHFILEINFO sfi;
@@ -1311,11 +1365,10 @@ void TrayNotifyDlg::RefreshProperties(const NotifyIconDlgInfo &entry)
         }
     }
 
-    if (hicon) {
-        SendMessage(GetDlgItem(_hwnd, IDC_PICTURE), STM_SETICON, (LPARAM)hicon, 0);
-        DestroyIcon(hicon);
-    } else
-        SendMessage(GetDlgItem(_hwnd, IDC_PICTURE), STM_SETICON, 0, 0);
+    // the control uses the icon until the next one is set: destroy the previous one, not this one
+    HICON old = (HICON)SendMessage(GetDlgItem(_hwnd, IDC_PICTURE), STM_SETICON, (WPARAM)hicon, 0);
+    if (old)
+        DestroyIcon(old);
 }
 
 void TrayNotifyDlg::SetIconMode(NOTIFYICONMODE mode)

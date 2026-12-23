@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -322,7 +323,7 @@ void Entry::sort_directory(SORT_ORDER sortOrder)
 {
     if (sortOrder != SORT_NONE) {
         Entry *entry = _down;
-        Entry **array, **p;
+        Entry **p;
         int len;
 
         len = 0;
@@ -330,7 +331,8 @@ void Entry::sort_directory(SORT_ORDER sortOrder)
             ++len;
 
         if (len) {
-            array = (Entry **) alloca(len * sizeof(Entry *));
+            std::vector<Entry *> sorted(len);   // on the heap: a folder can have very many entries
+            Entry **array = &sorted[0];
 
             p = array;
             for (entry = _down; entry; entry = entry->_next)

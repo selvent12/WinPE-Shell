@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -186,11 +187,45 @@ BOOL time_to_filetime(const time_t *t, FILETIME *ftime)
 }
 
 
-BOOL launch_file(HWND hwnd, LPCTSTR cmd, UINT nCmdShow, LPCTSTR parameters)
+static bool IsPlainFile(LPCTSTR path)
+{
+    DWORD attribs = GetFileAttributes(path);
+
+    return attribs != INVALID_FILE_ATTRIBUTES && !(attribs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool ResolveSystemProgram(LPCTSTR cmd, LPTSTR path, DWORD cch)
+{
+    if (!cmd || !*cmd || _tcspbrk(cmd, TEXT("\\/:\"")))
+        return false;
+
+    LPCTSTR ext = _tcschr(cmd, '.') ? TEXT("") : TEXT(".exe");
+
+    for (int i = 0; i < 2; i++) {
+        TCHAR dir[MAX_PATH];
+        UINT l = i ? GetWindowsDirectory(dir, COUNTOF(dir)) : GetSystemDirectory(dir, COUNTOF(dir));
+
+        if (!l || l >= COUNTOF(dir))
+            continue;
+
+        if (_sntprintf_s(path, cch, _TRUNCATE, TEXT("%s\\%s%s"), dir, cmd, ext) > 0 && IsPlainFile(path))
+            return true;
+    }
+
+    *path = '\0';
+    return false;
+}
+
+BOOL launch_file(HWND hwnd, LPCTSTR cmd, UINT nCmdShow, LPCTSTR parameters, LPCTSTR directory)
 {
     CONTEXT("launch_file()");
 
-    HINSTANCE hinst = ShellExecute(hwnd, NULL/*operation*/, cmd, parameters, NULL/*dir*/, nCmdShow);
+    TCHAR path[MAX_PATH];
+
+    if (ResolveSystemProgram(cmd, path, COUNTOF(path)))
+        cmd = path;
+
+    HINSTANCE hinst = ShellExecute(hwnd, NULL/*operation*/, cmd, parameters, directory, nCmdShow);
 
     if ((INT_PTR)hinst <= 32) {
         display_error(hwnd, GetLastError());
@@ -370,7 +405,7 @@ typedef void (WINAPI *RUNDLLPROC)(HWND hwnd, HINSTANCE hinst, LPCTSTR cmdline, D
 
 BOOL RunDLL(HWND hwnd, LPCTSTR dllname, LPCSTR procname, LPCTSTR cmdline, UINT nCmdShow)
 {
-    HMODULE hmod = LoadLibrary(dllname);
+    HMODULE hmod = LoadLibraryEx(dllname, NULL, _tcspbrk(dllname, TEXT("\\/:")) ? 0 : LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!hmod)
         return FALSE;
 
@@ -409,7 +444,12 @@ BOOL launch_cpanel(HWND hwnd, LPCTSTR applet)
     _tcsncpy_s(parameters, _countof(parameters), TEXT("shell32.dll,Control_RunDLL "), _TRUNCATE);
     _tcsncat_s(parameters, _countof(parameters), applet, _TRUNCATE);
 
-    return ((INT_PTR)ShellExecute(hwnd, TEXT("open"), TEXT("rundll32.exe"), parameters, NULL, SW_SHOWDEFAULT) > 32);
+    TCHAR rundll[MAX_PATH];
+
+    if (!ResolveSystemProgram(TEXT("rundll32.exe"), rundll, COUNTOF(rundll)))
+        return FALSE;
+
+    return ((INT_PTR)ShellExecute(hwnd, TEXT("open"), rundll, parameters, NULL, SW_SHOWDEFAULT) > 32);
 }
 
 
@@ -564,6 +604,8 @@ std::string w2s(const std::wstring& wstr)
     char *destTemp = NULL;
 
     len = WideCharToMultiByte(CP_ACP, 0, srcTemp, -1, NULL, 0, NULL, NULL);
+    if (len <= 0)
+        return std::string();
     destTemp = new char[len];
     WideCharToMultiByte(CP_ACP, 0, srcTemp, -1, destTemp, len, NULL, NULL);
 
@@ -579,6 +621,8 @@ std::string w2s(const wchar_t *wstr)
     char *destTemp = NULL;
 
     len = WideCharToMultiByte(CP_ACP, 0, srcTemp, -1, NULL, 0, NULL, NULL);
+    if (len <= 0)
+        return std::string();
     destTemp = new char[len];
     WideCharToMultiByte(CP_ACP, 0, srcTemp, -1, destTemp, len, NULL, NULL);
 

@@ -1,3 +1,4 @@
+// Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md.
 
 #include <string>
 #include "..\vendor\json.h"

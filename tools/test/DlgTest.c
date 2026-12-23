@@ -1,5 +1,5 @@
 /*
- * DlgTest.exe - minimal reproduction of the Open/Save dialog problem in WinPE. Own code, MSVC /MT.
+ * DlgTest.exe - minimal reproduction of the Open/Save dialog problem in WinPE. Own code, GNU LGPL 2.1 or later, MSVC /MT.
  *   DlgTest.exe <mode> <logfile>
  *   mode: ifd    IFileOpenDialog::Show (modern dialog)
  *         gofn   GetOpenFileNameW, Explorer style (ends up in the modern dialog on current Windows)
@@ -30,6 +30,7 @@
 #pragma comment(lib, "user32.lib")
 
 static HANDLE g_log = INVALID_HANDLE_VALUE;
+static CRITICAL_SECTION g_logCs;    /* main thread and watcher write and close the log */
 static DWORD g_t0;
 static volatile LONG g_seen = 0;
 
@@ -39,7 +40,9 @@ static void Log(const wchar_t *fmt, ...)
     va_start(ap, fmt); _vsnwprintf_s(msg, _countof(msg), _TRUNCATE, fmt, ap); va_end(ap);
     _snwprintf_s(line, _countof(line), _TRUNCATE, L"[%6lu ms] %s\r\n", GetTickCount() - g_t0, msg);
     len = WideCharToMultiByte(CP_UTF8, 0, line, -1, u8, sizeof(u8), NULL, NULL);
+    EnterCriticalSection(&g_logCs);
     if (len > 1 && g_log != INVALID_HANDLE_VALUE) { WriteFile(g_log, u8, (DWORD)(len - 1), &n, NULL); FlushFileBuffers(g_log); }
+    LeaveCriticalSection(&g_logCs);
 }
 
 static BOOL CALLBACK FindDlg(HWND h, LPARAM lp)
@@ -81,12 +84,16 @@ int wmain(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argc > 1 ? argv[1] : L"ifd";
     HRESULT hr = S_OK; BOOL ok = FALSE; wchar_t file[MAX_PATH] = L"";
+    HANDLE th;
     g_t0 = GetTickCount();
+    InitializeCriticalSection(&g_logCs);
     if (argc > 2) g_log = CreateFileW(argv[2], FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
     Log(L"DlgTest mode=%s pid=%lu", mode, GetCurrentProcessId());
     hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     Log(L"CoInitializeEx hr=0x%08lx", (unsigned long)hr);
-    CloseHandle(CreateThread(NULL, 0, Watcher, NULL, 0, NULL));
+    th = CreateThread(NULL, 0, Watcher, NULL, 0, NULL);
+    if (!th) { Log(L"CreateThread failed %lu: nothing would close the dialog", GetLastError()); return 4; }
+    CloseHandle(th);
 
     if (_wcsicmp(mode, L"ifd") == 0) {
         IFileOpenDialog *d = NULL;
@@ -118,6 +125,9 @@ int wmain(int argc, wchar_t **argv)
     }
     Log(L"END mode=%s dialog_seen=%ld", mode, g_seen);
     CoUninitialize();
+    EnterCriticalSection(&g_logCs);
     if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
+    g_log = INVALID_HANDLE_VALUE;
+    LeaveCriticalSection(&g_logCs);
     return g_seen ? 0 : 3;
 }

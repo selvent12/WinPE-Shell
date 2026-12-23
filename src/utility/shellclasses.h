@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -572,9 +573,8 @@ struct ShellLinkPtr : public IShellLinkPtr {
     typedef IShellLinkPtr super;
 
     ShellLinkPtr(IShellLink *p)
-        :  super(p)
+        :  super(p)     // adds its own reference
     {
-        p->AddRef();
     }
 
     bool    empty() const {return !operator bool();}    //NOTE: see SIfacePtr::empty()
@@ -766,6 +766,11 @@ struct ShellPath : public SShellPtr<ITEMIDLIST> {
 
     void operator+=(const SHITEMID &o)
     {
+        if (!_p) {      // empty path: ILGetSize() is 0
+            *this = o;
+            return;
+        }
+
         int l0 = ILGetSize(_p);
         LPBYTE p = (LPBYTE)_malloc->Alloc(l0 + o.cb);
         int l = l0 - 2;

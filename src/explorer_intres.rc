@@ -1,3 +1,4 @@
+// Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md.
 // Microsoft Visual C++ generated resource script.
 //
 #include "resource.h"
@@ -196,20 +197,20 @@ LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
  FILEFLAGS 0x0L
 #endif
  FILEOS 0x40004L
- FILETYPE 0x2L
+ FILETYPE 0x1L
  FILESUBTYPE 0x0L
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "FreeMan"
-            VALUE "FileDescription", "Windows WinXShell"
+            VALUE "CompanyName", "WinPE-Shell"
+            VALUE "FileDescription", "WinPE-Shell"
             VALUE "FileVersion", "1,0,8,15"
-            VALUE "InternalName", "WinXShell"
-            VALUE "LegalCopyright", "(c) FreeMan. All rights reserved."
-            VALUE "OriginalFilename", "WinXShell.exe"
-            VALUE "ProductName", "WINXSHELL.EXE"
+            VALUE "InternalName", "WinPE-Shell"
+            VALUE "LegalCopyright", "GNU LGPL 2.1 or later. Based on ReactOS Explorer (Martin Fuchs) and WinXShell (FreeMan)."
+            VALUE "OriginalFilename", "WinPE-Shell.exe"
+            VALUE "ProductName", "WinPE-Shell"
             VALUE "ProductVersion", "1.0.0.0"
         END
     END

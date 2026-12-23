@@ -59,6 +59,7 @@ static struct {
     int sel;
     int modeCur, modePend;      /* 0 extend, 1 duplicate, 2+k only k */
     DWORD dpiCur, dpiPend, dpiSystem;
+    DWORD dpiPrev;              /* scale before Apply: "Revert" brings it back too */
     double s;
     HFONT font, fontBold;
     RECT map, monRc[DC_MAXMON];
@@ -73,7 +74,7 @@ static struct {
     volatile LONG nbri;         /* -1 = probing */
     int briOf[DC_MAXMON];       /* monitor -> brightness target, -1 none */
     HANDLE briThread, briEvent;
-    volatile LONG briWant, briWantTarget, briWantGen, briQuit, briReprobe;
+    volatile LONG briWant, briWantTarget, briWantGen, briQuit, briReprobe;      /* want*: one request, under s_briCs */
     LONG briGenUI;              /* probe generation the UI copy (bri/briPct/nbri) belongs to */
     BOOL briShown;
     BOOL dimOk;                 /* no brightness control: the row dims the screen instead (dim.c) */
@@ -208,18 +209,33 @@ static void JEsc(const wchar_t *in, wchar_t *out, size_t cch)
 {
     size_t i = 0;
     for (; *in && i + 2 < cch; in++) {
+        if (*in < 0x20) continue;
         if (*in == L'"' || *in == L'\\') out[i++] = L'\\';
         out[i++] = *in;
     }
     out[i] = 0;
 }
 
+/* appends; FALSE (and *len unchanged) when it does not fit */
+static BOOL JPut(wchar_t *txt, size_t cch, int *len, const wchar_t *fmt, ...)
+{
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = _vsnwprintf_s(txt + *len, cch - (size_t)*len, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n < 0) return FALSE;
+    *len += n;
+    return TRUE;
+}
+
 static void SaveDefault(void)
 {
-    wchar_t *old = ReadTextFile(WPS_DISPJSON), gpu[128] = L"", txt[4096], esc[160], prim[32] = L"";
+    wchar_t *old = ReadTextFile(WPS_DISPJSON), gpu[128] = L"", txt[4096], esc[260], prim[32] = L"", tmp[MAX_PATH], *sl;
+    BOOL ok;
     CfgMon cm[DC_MAXMON], ids[DC_MAXMON];
     long fbw = 1920, fbh = 1080;
-    int ncm = 0, k, j, nids = 0, len, primIdx = -1;
+    int ncm = 0, k, j, nids = 0, len = 0, primIdx = -1;
     const wchar_t *mode;
     char utf8[8192];
     HANDLE h;
@@ -265,9 +281,10 @@ static void SaveDefault(void)
         nids++;
     }
     mode = g.st.topo == DC_TOPO_EXTEND ? L"extend" : (g.st.topo == DC_TOPO_CLONE ? L"duplicate" : L"single");
-    len = _snwprintf_s(txt, _countof(txt), _TRUNCATE, L"{\r\n");
-    if (gpu[0]) { JEsc(gpu, esc, _countof(esc)); len += _snwprintf_s(txt + len, _countof(txt) - len, _TRUNCATE, L"  \"gpu\": \"%s\",\r\n", esc); }
-    len += _snwprintf_s(txt + len, _countof(txt) - len, _TRUNCATE, L"  \"mode\": \"%s\",\r\n  \"primary\": \"%s\",\r\n  \"monitors\": [\r\n", mode, prim);
+    ok = JPut(txt, _countof(txt), &len, L"{\r\n");
+    if (gpu[0]) { JEsc(gpu, esc, _countof(esc)); ok = JPut(txt, _countof(txt), &len, L"  \"gpu\": \"%s\",\r\n", esc) && ok; }
+    JEsc(prim, esc, _countof(esc));
+    ok = JPut(txt, _countof(txt), &len, L"  \"mode\": \"%s\",\r\n  \"primary\": \"%s\",\r\n  \"monitors\": [\r\n", mode, esc) && ok;
     for (j = 0; j < nids; j++) {
         const DcMonitor *mo = &g.st.m[ids[j].w];
         const DcMonitor *pm = primIdx >= 0 ? &g.st.m[primIdx] : mo;
@@ -278,24 +295,31 @@ static void SaveDefault(void)
             pos = o->x >= mo->x ? L"left" : L"right";
         }
         JEsc(ids[j].id, esc, _countof(esc));
-        len += _snwprintf_s(txt + len, _countof(txt) - len, _TRUNCATE,
+        ok = JPut(txt, _countof(txt), &len,
                             L"    { \"id\": \"%s\", \"width\": %lu, \"height\": %lu, \"refresh\": %lu, \"position\": \"%s\", \"x\": %d, \"y\": %d, \"rotation\": %d }%s\r\n",
-                            esc, mo->nw, mo->nh, mo->hz, pos, mo->x, mo->y, mo->rot, j + 1 < nids ? L"," : L"");
+                            esc, mo->nw, mo->nh, mo->hz, pos, mo->x, mo->y, mo->rot, j + 1 < nids ? L"," : L"") && ok;
     }
     /* "scale" (percent) is what the start uses; "dpiMode" stays for the builder's registry default */
-    len += _snwprintf_s(txt + len, _countof(txt) - len, _TRUNCATE, L"  ],\r\n  \"scale\": %lu,\r\n  \"dpiMode\": \"%s\",\r\n  \"fallbackResolution\": { \"width\": %ld, \"height\": %ld }\r\n}\r\n",
-                        g.dpiPend * 100 / 96, ModeFromDpi(g.dpiPend), fbw, fbh);
-    (void)len;
-    k = WideCharToMultiByte(CP_UTF8, 0, txt, -1, utf8, sizeof(utf8), NULL, NULL);
-    h = CreateFileW(WPS_DISPJSON, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (k <= 1 || h == INVALID_HANDLE_VALUE || !WriteFile(h, utf8, (DWORD)(k - 1), &wr, NULL)) {
-        DWORD e = GetLastError();
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    ok = JPut(txt, _countof(txt), &len, L"  ],\r\n  \"scale\": %lu,\r\n  \"dpiMode\": \"%s\",\r\n  \"fallbackResolution\": { \"width\": %ld, \"height\": %ld }\r\n}\r\n",
+                        g.dpiPend * 100 / 96, ModeFromDpi(g.dpiPend), fbw, fbh) && ok;
+    k = ok ? WideCharToMultiByte(CP_UTF8, 0, txt, -1, utf8, sizeof(utf8), NULL, NULL) : 0;
+    /* a new file next to it, then swapped: a failed write keeps the old settings */
+    wcsncpy_s(tmp, _countof(tmp), WPS_DISPJSON, _TRUNCATE);
+    if ((sl = wcsrchr(tmp, L'\\')) != NULL) { *sl = 0; CreateDirectoryW(tmp, NULL); }
+    ok = k > 1 && _snwprintf_s(tmp, _countof(tmp), _TRUNCATE, L"%s.tmp", WPS_DISPJSON) > 0;
+    if (!ok) SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    h = ok ? CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+    ok = h != INVALID_HANDLE_VALUE && WriteFile(h, utf8, (DWORD)(k - 1), &wr, NULL) && wr == (DWORD)(k - 1);
+    wr = GetLastError();
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (ok) { ok = MoveFileExW(tmp, WPS_DISPJSON, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); wr = GetLastError(); }
+    if (!ok) {
+        DWORD e = wr;
+        if (h != INVALID_HANDLE_VALUE) DeleteFileW(tmp);
         Log(L"display: save %s FAILED err=%lu", WPS_DISPJSON, e);
         SetStatus(L"Could not write %s (error %lu).", WPS_DISPJSON, e);
         return;
     }
-    CloseHandle(h);
     Log(L"display: saved %s: mode=%s primary=%s monitors=%d dpiMode=%s", WPS_DISPJSON, mode, prim, nids, ModeFromDpi(g.dpiPend));
     SetStatus(L"Saved as default in %s (this session only: X: is a RAM disk).", WPS_DISPJSON);
 }
@@ -320,6 +344,7 @@ static DWORD WINAPI BriWorker(LPVOID p)
     int n, i;
     LONG gen = 0;
     (void)p;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
     for (;;) {
         int pct[BRI_MAX];
         Bri_Free(s_wbri, s_wn);
@@ -333,15 +358,18 @@ static DWORD WINAPI BriWorker(LPVOID p)
         s_briSnapN = n;
         s_briSnapGen = gen;
         LeaveCriticalSection(&s_briCs);
-        PostMessageW(g.hwnd, WM_APP_BRI, (WPARAM)gen, 0);
+        if (!g.briQuit) PostMessageW(g.hwnd, WM_APP_BRI, (WPARAM)gen, 0);
         for (;;) {
-            LONG v, t;
+            LONG v, t, wg;
             WaitForSingleObject(g.briEvent, INFINITE);
             if (g.briQuit) { Bri_Free(s_wbri, s_wn); s_wn = 0; CoUninitialize(); return 0; }
             if (InterlockedExchange(&g.briReprobe, 0)) break;
-            v = InterlockedExchange(&g.briWant, -1);
+            EnterCriticalSection(&s_briCs);
+            v = g.briWant; g.briWant = -1;
             t = g.briWantTarget;
-            if (v >= 0 && g.briWantGen != gen) { Log(L"display: brightness request for an old target list dropped"); continue; }
+            wg = g.briWantGen;
+            LeaveCriticalSection(&s_briCs);
+            if (v >= 0 && wg != gen) { Log(L"display: brightness request for an old target list dropped"); continue; }
             if (v >= 0 && t >= 0 && t < s_wn) {
                 BOOL ok = Bri_SetPercent(&s_wbri[t], (int)v);
                 int back = Bri_GetPercent(&s_wbri[t]);
@@ -776,6 +804,7 @@ static void FinishConfirm(BOOL keep, const wchar_t *how)
         Dc_FreeSnap(&g.snap);
         g.busy = FALSE;
         Sleep(300);
+        if (g.dpiPrev) g.dpiCur = g.dpiPrev;
         ReapplyScale(&restart, L"after the revert");   /* a display switched back on gets Windows' default scale */
         if (restart) RestartShell();
         Requery(L"reverted");
@@ -808,11 +837,13 @@ static LRESULT CALLBACK ConfirmProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_KEEP) FinishConfirm(TRUE, L"Keep changes");
-        else if (LOWORD(wp) == IDC_REVERT || LOWORD(wp) == IDCANCEL) FinishConfirm(FALSE, L"Revert");
+        else if (LOWORD(wp) == IDC_REVERT || LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) FinishConfirm(FALSE, L"Revert");
         return 0;
     case WM_CLOSE:
         FinishConfirm(FALSE, L"confirmation closed");
         return 0;
+    case DM_GETDEFID:       /* Enter (IsDialogMessage): the button with the focus, else Revert */
+        return MAKELRESULT(GetFocus() == GetDlgItem(h, IDC_KEEP) ? IDC_KEEP : IDC_REVERT, DC_HASDEFID);
     case WM_CTLCOLORSTATIC:
         SetBkMode((HDC)wp, TRANSPARENT);
         return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
@@ -858,7 +889,11 @@ static void ShowConfirm(void)
     ShowWindow(g.confirm, SW_SHOW);
     ForceForeground(g.confirm);
     SetFocus(b);
-    SetTimer(g.confirm, TM_COUNTDOWN, 1000, NULL);
+    if (!SetTimer(g.confirm, TM_COUNTDOWN, 1000, NULL)) {      /* no countdown = no automatic way back */
+        Log(L"display: countdown timer failed err=%lu - reverting", GetLastError());
+        FinishConfirm(FALSE, L"no countdown timer");
+        return;
+    }
     Log(L"display: confirmation shown (revert in %d s) at %d,%d", REVERT_SECONDS, x, y);
 }
 
@@ -954,6 +989,7 @@ static void Apply(void)
     LONG rc = 0;
     BOOL ok, restart = FALSE;   /* the shell is restarted ONCE, at the end, if any scale changed */
     if (g.busy || g.confirming) return;
+    g.dpiPrev = g.dpiCur;
     if (g.dpiPend != g.dpiCur) {
         BOOL changed = FALSE;
         int pct = (int)(g.dpiPend * 100 / 96);
@@ -992,6 +1028,7 @@ static void Apply(void)
         Dc_FreeSnap(&g.snap);
         Log(L"display: apply FAILED (%s); restore rc=%ld", err, r2);
         Sleep(300);
+        g.dpiCur = g.dpiPrev;
         ReapplyScale(&restart, L"after a refused layout change");
         if (restart) RestartShell();
         Requery(L"apply failed");
@@ -1023,17 +1060,22 @@ static void RestartShell(void)
 /* window                                                                                            */
 /* ------------------------------------------------------------------------------------------------ */
 
+static BOOL CALLBACK SetFontCb(HWND c, LPARAM lp) { SendMessageW(c, WM_SETFONT, (WPARAM)lp, TRUE); return TRUE; }
+
+/* new fonts on all controls first, then the old ones go */
 static void CreateFonts(void)
 {
-    if (g.font) DeleteObject(g.font);
-    if (g.fontBold) DeleteObject(g.fontBold);
+    HFONT f = g.font, b = g.fontBold;
     g.font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                          CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     g.fontBold = CreateFontW(-S(12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                              CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    EnumChildWindows(g.hwnd, SetFontCb, (LPARAM)g.font);
+    if (g.confirm) EnumChildWindows(g.confirm, SetFontCb, (LPARAM)g.font);
+    if (Ctl(IDC_INFO)) SendMessageW(Ctl(IDC_INFO), WM_SETFONT, (WPARAM)g.fontBold, TRUE);
+    if (f) DeleteObject(f);
+    if (b) DeleteObject(b);
 }
-
-static BOOL CALLBACK SetFontCb(HWND c, LPARAM lp) { SendMessageW(c, WM_SETFONT, (WPARAM)lp, TRUE); return TRUE; }
 
 static void Place(int id, int x, int y, int w, int h) { SetWindowPos(Ctl(id), NULL, S(x), S(y) - g.scrollY, S(w), S(h), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS); }
 
@@ -1146,6 +1188,14 @@ static void MakeControls(HWND h)
     FillScaleList();
 }
 
+/* duplicate mode: monitors that share a source share its settings */
+static void SyncClones(void)
+{
+    int k;
+    if (g.st.topo != DC_TOPO_CLONE) return;
+    for (k = 0; k < g.st.n; k++) if (k != g.sel && !_wcsicmp(g.st.m[k].gdi, g.st.m[g.sel].gdi)) g.pend[k] = g.pend[g.sel];
+}
+
 static void OnCommand(int id, int code)
 {
     LPARAM v;
@@ -1169,15 +1219,15 @@ static void OnCommand(int id, int code)
             p->w = LOWORD(v); p->h = HIWORD(v);
             FillHz();
             Log(L"display: monitor %d resolution selection %lux%lu@%lu", g.sel + 1, p->w, p->h, p->hz);
-            if (g.st.topo == DC_TOPO_CLONE) for (k = 0; k < g.st.n; k++) if (k != g.sel && !_wcsicmp(g.st.m[k].gdi, g.st.m[g.sel].gdi)) g.pend[k] = *p;
+            SyncClones();
             UpdateEnable();
         }
         break;
     case IDC_HZ:
-        if (code == CBN_SELCHANGE && (v = CbData(IDC_HZ)) >= 0) { p->hz = (DWORD)v; Log(L"display: monitor %d refresh selection %lu", g.sel + 1, p->hz); UpdateEnable(); }
+        if (code == CBN_SELCHANGE && (v = CbData(IDC_HZ)) >= 0) { p->hz = (DWORD)v; Log(L"display: monitor %d refresh selection %lu", g.sel + 1, p->hz); SyncClones(); UpdateEnable(); }
         break;
     case IDC_ROT:
-        if (code == CBN_SELCHANGE && (v = CbData(IDC_ROT)) >= 0) { p->rot = (int)v; Log(L"display: monitor %d orientation selection %d", g.sel + 1, p->rot); UpdateEnable(); }
+        if (code == CBN_SELCHANGE && (v = CbData(IDC_ROT)) >= 0) { p->rot = (int)v; Log(L"display: monitor %d orientation selection %d", g.sel + 1, p->rot); SyncClones(); UpdateEnable(); }
         break;
     case IDC_PRIMARY:
         if (code == BN_CLICKED) {
@@ -1241,9 +1291,11 @@ static LRESULT CALLBACK DisplayProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             _snwprintf_s(v, _countof(v), _TRUNCATE, L"%d%%", pos);
             SetWindowTextW(Ctl(IDC_BRIVAL), v);
             g.briPct[g.briOf[g.sel]] = pos;
-            InterlockedExchange(&g.briWantTarget, g.briOf[g.sel]);
-            InterlockedExchange(&g.briWantGen, g.briGenUI);
-            InterlockedExchange(&g.briWant, pos);
+            EnterCriticalSection(&s_briCs);
+            g.briWantTarget = g.briOf[g.sel];
+            g.briWantGen = g.briGenUI;
+            g.briWant = pos;
+            LeaveCriticalSection(&s_briCs);
             SetEvent(g.briEvent);
         } else if ((HWND)lp == Ctl(IDC_BRIGHT) && g.dimOk) {
             /* screen dimming: live while a dimmer runs; a new dimmer process only when the slider is released */
@@ -1286,8 +1338,6 @@ static LRESULT CALLBACK DisplayProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         RECT *r = (RECT *)lp;
         g.s = HIWORD(wp) / 96.0;
         CreateFonts();
-        EnumChildWindows(h, SetFontCb, (LPARAM)g.font);
-        SendMessageW(Ctl(IDC_INFO), WM_SETFONT, (WPARAM)g.fontBold, TRUE);
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         Layout();
         Log(L"display: window DPI changed to %u", (unsigned)HIWORD(wp));
@@ -1332,6 +1382,7 @@ int DisplayWindow(const wchar_t *uri, int argc, wchar_t **argv)
     g.hi = GetModuleHandleW(NULL);
     g.briWant = -1; g.briWantTarget = -1; g.nbri = -1;
     g.dimOk = Dim_Available();
+    InitializeCriticalSection(&s_briCs);
     for (i = 0; i < DC_MAXMON; i++) g.briOf[i] = -1;
     for (i = 0; i < argc; i++) if (!_wcsicmp(argv[i], L"/select") && i + 1 < argc) want = _wtoi(argv[i + 1]) - 1;
     if (uri && !_wcsnicmp(uri, L"ms-settings:screenrotation", 26)) g.selectRotation = TRUE;
@@ -1363,10 +1414,8 @@ int DisplayWindow(const wchar_t *uri, int argc, wchar_t **argv)
     g.hwnd = CreateWindowExW(WS_EX_APPWINDOW, DISP_CLASS, L"Display", st, mi.rcWork.left + 40, mi.rcWork.top + 40, 600, 700, NULL, NULL, g.hi, NULL);
     if (!g.hwnd) { Log(L"display: CreateWindow failed err=%lu", GetLastError()); return 1; }
     g.s = WindowDpi(g.hwnd) / 96.0;
-    CreateFonts();
     MakeControls(g.hwnd);
-    EnumChildWindows(g.hwnd, SetFontCb, (LPARAM)g.font);
-    SendMessageW(Ctl(IDC_INFO), WM_SETFONT, (WPARAM)g.fontBold, TRUE);
+    CreateFonts();
     Layout();
     Requery(L"open");
     if (want >= 0 && want < g.st.n) SelectMonitor(want, L"/select");
@@ -1382,7 +1431,6 @@ int DisplayWindow(const wchar_t *uri, int argc, wchar_t **argv)
     Dc_Describe(&g.st, d, _countof(d));
     Log(L"display: window open (uri=%s) dpi-scale=%.2f rect=%ld,%ld,%ldx%ld: %s", uri ? uri : L"", g.s, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, d);
 
-    InitializeCriticalSection(&s_briCs);
     g.briEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     g.briThread = g.briEvent ? CreateThread(NULL, 0, BriWorker, NULL, 0, NULL) : NULL;
     if (!g.briThread) Log(L"display: brightness worker not started err=%lu (row stays hidden)", GetLastError());
@@ -1396,7 +1444,10 @@ int DisplayWindow(const wchar_t *uri, int argc, wchar_t **argv)
     if (g.briThread) {
         InterlockedExchange(&g.briQuit, 1);
         SetEvent(g.briEvent);
-        if (WaitForSingleObject(g.briThread, 5000) != WAIT_OBJECT_0) Log(L"display: brightness worker did not stop in 5 s");
+        if (WaitForSingleObject(g.briThread, 5000) != WAIT_OBJECT_0) {     /* it still uses the event: left to the process end */
+            Log(L"display: brightness worker did not stop in 5 s");
+            g.briEvent = NULL;
+        }
         CloseHandle(g.briThread);
     }
     if (g.briEvent) CloseHandle(g.briEvent);

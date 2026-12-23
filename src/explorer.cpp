@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005, 2006 Martin Fuchs
  *
@@ -334,15 +335,16 @@ int Icon::add_to_imagelist(HIMAGELIST himl, HDC hdc_wnd, COLORREF bk_color, HBRU
     int ret;
 
     if (_itype == IT_SYSCACHE) {
-        HIMAGELIST himl = g_Globals._icon_cache.get_sys_imagelist();
+        // the source; the parameter himl is the list that gets the picture
+        HIMAGELIST himlSys = g_Globals._icon_cache.get_sys_imagelist();
 
         int cx, cy;
-        ImageList_GetIconSize(himl, &cx, &cy);
+        ImageList_GetIconSize(himlSys, &cx, &cy);
 
         HBITMAP hbmp = CreateCompatibleBitmap(hdc_wnd, cx, cy);
         HDC hdc = CreateCompatibleDC(hdc_wnd);
         HBITMAP hbmp_old = SelectBitmap(hdc, hbmp);
-        ImageList_DrawEx(himl, _sys_idx, hdc, 0, 0, cx, cy, bk_color, CLR_DEFAULT, ILD_NORMAL);
+        ImageList_DrawEx(himlSys, _sys_idx, hdc, 0, 0, cx, cy, bk_color, CLR_DEFAULT, ILD_NORMAL);
         SelectBitmap(hdc, hbmp_old);
         DeleteDC(hdc);
 
@@ -838,10 +840,11 @@ bool ExplorerCmd::EvaluateOption(LPCTSTR option)
             return false;
 
         if ((SelectOpt == TRUE) && (PathFileExists(option))) {
-            TCHAR szDir[MAX_PATH];
+            TCHAR szDrive[_MAX_DRIVE], szDir[MAX_PATH];
 
-            _tsplitpath(option, szPath, szDir, NULL, NULL);
-            _tcsncat_s(szPath, _countof(szPath), szDir, _TRUNCATE);
+            if (_tsplitpath_s(option, szDrive, _countof(szDrive), szDir, _countof(szDir), NULL, 0, NULL, 0) != 0)
+                return false;
+            _sntprintf_s(szPath, _countof(szPath), _TRUNCATE, TEXT("%s%s"), szDrive, szDir);
             PathRemoveBackslash(szPath);
             _path = szPath;
             SelectOpt = FALSE;
@@ -1026,19 +1029,21 @@ static void CloseShellProcess()
     HWND shellWindow = GetShellWindow();
 
     if (shellWindow) {
-        DWORD pid;
+        DWORD pid = 0;
 
         // terminate shell process for NT like systems
         GetWindowThreadProcessId(shellWindow, &pid);
-        HANDLE hProcess = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+        HANDLE hProcess = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
 
         // On Win 9x it's sufficient to destroy the shell window.
         DestroyWindow(shellWindow);
 
-        if (TerminateProcess(hProcess, 0))
-            WaitForSingleObject(hProcess, 10000); //INFINITE
+        if (hProcess) {
+            if (TerminateProcess(hProcess, 0))
+                WaitForSingleObject(hProcess, 10000); //INFINITE
 
-        CloseHandle(hProcess);
+            CloseHandle(hProcess);
+        }
     }
 }
 
@@ -1057,9 +1062,10 @@ static void ChangeUserProfileEnv()
 
 // A bad argument to a secure CRT function (a buffer too small for _tsplitpath_s, ...) ends the process by default; the
 // shell logs it and goes on: the function has already returned an error and emptied its output buffer.
+// OutputDebugString and not LOG(): LOG() itself uses the CRT, so it could come back here.
 static void __cdecl ShellInvalidParameter(const wchar_t *, const wchar_t *, const wchar_t *, unsigned int, uintptr_t)
 {
-    LOG(TEXT("CRT invalid parameter (buffer too small / bad argument) - call skipped\n"));
+    OutputDebugStringW(L"CRT invalid parameter (buffer too small / bad argument) - call skipped\n");
 }
 
 int WINAPI _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPTSTR lpCmdLine, int nShowCmd)
@@ -1067,6 +1073,10 @@ int WINAPI _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPTSTR lpCmdL
     CONTEXT("WinMain()");
 
     _set_invalid_parameter_handler(ShellInvalidParameter);
+
+    // the shell runs as SYSTEM: no DLL and no program from the current directory
+    SetDllDirectoryW(L"");
+    SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
 
     BOOL any_desktop_running = IsAnyDesktopRunning();
 
@@ -1169,6 +1179,7 @@ int WINAPI _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPTSTR lpCmdL
             (*g_SHDOCVW_ShellDDEInit)(TRUE);
     }
 
+#ifdef _DEBUG
     if (_tcsstr(ext_options, TEXT("-debug"))) {
         DebugMode = true;
         Sleep(10000);
@@ -1182,6 +1193,7 @@ int WINAPI _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPTSTR lpCmdL
         asm("int3");
 #endif
     }
+#endif  // _DEBUG
 
     g_Globals.init(hInstance);
 
@@ -1219,16 +1231,13 @@ int WINAPI _tWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPTSTR lpCmdL
                     "-nodesktop    disable desktop mode\r\n"
                     "-explorer        display cabinet window regardless of enabled desktop mode\r\n"
                     "\r\n"
-                    "-install        replace previous shell application with WinXShell\r\n"
+                    "-install        close the running shell and start the desktop\r\n"
                     "\r\n"
                     "-noautostart    disable autostarts\r\n"
                     "-autostart    enable autostarts regardless of debug build\r\n"
                     "\r\n"
-                    "-console        open debug console\r\n"
-                    "\r\n"
-                    "-debug        activate GDB remote debugging stub\r\n"
-                    "-break        activate debugger breakpoint\r\n",
-                    "WinXShell - command line options", MB_OK);
+                    "-console        open debug console\r\n",
+                    "WinPE-Shell - command line options", MB_OK);
     }
 
     Thread *pSSOThread = NULL;

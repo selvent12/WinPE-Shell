@@ -19,6 +19,7 @@
 #include <wchar.h>
 
 #define DIM_CLASS       L"WinPE-Shell.Dim"
+#define DIM_MUTEX       L"Local\\WinPE-Shell.Dim"
 #define DIM_LAYER       L"WinPE-Shell.DimLayer"
 #define DIM_MIN         20
 #define WM_APP_DIM      (WM_APP + 1)
@@ -101,7 +102,15 @@ void Dim_Set(int pct)
         _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\" dim %d", exe, pct);
         if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
         else Log(L"dim: start failed err=%lu", GetLastError());
-    }
+    } else Gamma(100);      /* no dimmer: undo a ramp that an ended one left */
+}
+
+/* the ramp stays when the process ends: a crash must not leave the screen dark */
+static LONG WINAPI DimCrash(EXCEPTION_POINTERS *ep)
+{
+    (void)ep;
+    if (D.mode == 1) Gamma(100);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 static void DestroyLayers(void)
@@ -172,6 +181,11 @@ static LRESULT CALLBACK DimProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_APP_DIM:
         D.pct = Clamp((int)wp);
         SetWindowLongPtrW(h, GWLP_USERDATA, D.pct);
+        if (D.mode == 2 && D.nlayer > 0 && D.pct < 100) {       /* the slider is moved: same windows, new level, no flicker */
+            int i;
+            for (i = 0; i < D.nlayer; i++) SetLayeredWindowAttributes(D.layer[i], 0, (BYTE)MulDiv(100 - D.pct, 255, 100), LWA_ALPHA);
+            return 0;
+        }
         if (!Apply(L"new level") || D.pct >= 100) DestroyWindow(h);
         return 0;
     case WM_DISPLAYCHANGE:      /* new modes reset the gamma ramp and move the monitors */
@@ -184,6 +198,8 @@ static LRESULT CALLBACK DimProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_ENDSESSION:
+        if (!wp) return 0;      /* cancelled: the session goes on */
+        /* fall through */
     case WM_DESTROY:
         if (D.mode == 1) Gamma(100);
         DestroyLayers();
@@ -199,13 +215,25 @@ int DimCommand(int argc, wchar_t **argv)
     WNDCLASSW wc;
     MSG msg;
     HWND h;
-    int pct = argc > 2 ? Clamp(_wtoi(argv[2])) : 100;
+    HANDLE mutex;
+    int pct = 100;
 
-    if ((h = FindWindowW(DIM_CLASS, NULL)) != NULL) {   /* already running: hand over the level */
-        PostMessageW(h, WM_APP_DIM, (WPARAM)pct, 0);
+    if (argc > 2) {
+        wchar_t *end;
+        long v = wcstol(argv[2], &end, 10);
+        if (end == argv[2] || (*end && wcscmp(end, L"%"))) { Log(L"dim: '%s' is not a percentage", argv[2]); Message(L"dim: '%s' is not a percentage (20..100).", argv[2]); return 2; }
+        pct = v < DIM_MIN ? DIM_MIN : (v > 100 ? 100 : (int)v);
+    }
+    /* held until the window exists: two dimmers started at the same time (slider) would both stay */
+    mutex = CreateMutexW(NULL, FALSE, DIM_MUTEX);
+    if (mutex) WaitForSingleObject(mutex, 5000);
+    if ((h = FindWindowW(DIM_CLASS, NULL)) != NULL || pct >= 100) {
+        if (h) PostMessageW(h, WM_APP_DIM, (WPARAM)pct, 0);     /* already running: hand over the level */
+        else Gamma(100);                                        /* nothing running: only make sure no ramp is left over */
+        if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
         return 0;
     }
-    if (pct >= 100) { Gamma(100); return 0; }   /* nothing running: only make sure no ramp is left over */
+    SetUnhandledExceptionFilter(DimCrash);
 
     ZeroMemory(&wc, sizeof(wc));
     wc.lpfnWndProc = DimProc;
@@ -219,12 +247,14 @@ int DimCommand(int argc, wchar_t **argv)
 
     /* hidden top-level window (not message-only: WM_DISPLAYCHANGE is broadcast to top-level windows only) */
     D.ctl = CreateWindowExW(WS_EX_TOOLWINDOW, DIM_CLASS, L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
-    if (!D.ctl) { Log(L"dim: window failed err=%lu", GetLastError()); return 1; }
-    D.pct = pct;
-    SetWindowLongPtrW(D.ctl, GWLP_USERDATA, pct);
+    if (!D.ctl) Log(L"dim: window failed err=%lu", GetLastError());
+    else { D.pct = pct; SetWindowLongPtrW(D.ctl, GWLP_USERDATA, pct); }
+    if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
+    if (!D.ctl) return 1;
     if (!Apply(L"start")) {
-        DestroyWindow(D.ctl);
+        /* before DestroyWindow: its WM_QUIT would close the message at once */
         Message(L"The screen cannot be dimmed (no gamma ramp, no dimming layer) - see the log.");
+        DestroyWindow(D.ctl);
         return 1;
     }
     SetTimer(D.ctl, DIM_TIMER, 2000, NULL);

@@ -1,3 +1,4 @@
+# Part of WinPE-Shell. Own code, GNU LGPL 2.1 or later.
 <#
 .SYNOPSIS
   Runs INSIDE the WinPE image: system information as text, shown in Notepad.
@@ -55,7 +56,7 @@ Section 'Firmware' {
 
 Section 'Processor' {
     foreach ($c in Get-CimInstance Win32_Processor) {
-        Add "  $($c.Name.Trim())"
+        Add "  $("$($c.Name)".Trim())"
         Add "    $($c.NumberOfCores) cores, $($c.NumberOfLogicalProcessors) threads, max $($c.MaxClockSpeed) MHz"
     }
 }
@@ -63,7 +64,7 @@ Section 'Processor' {
 Section 'Memory' {
     $cs = Get-CimInstance Win32_ComputerSystem
     $os = Get-CimInstance Win32_OperatingSystem
-    Add "  Installed:     $(GB $cs.TotalPhysicalMemory)  (free now: $(GB ($os.FreePhysicalMemory * 1KB)))"
+    Add "  Installed:     $(GB $cs.TotalPhysicalMemory)  (free now: $(GB $(if ($null -ne $os.FreePhysicalMemory) { $os.FreePhysicalMemory * 1KB })))"
     $arr = @(Get-CimInstance Win32_PhysicalMemoryArray -ErrorAction SilentlyContinue)
     $slots = ($arr | Measure-Object MemoryDevices -Sum).Sum
     $mods = @(Get-CimInstance Win32_PhysicalMemory)
@@ -110,6 +111,8 @@ Section 'Network adapters' {
     foreach ($a in $n) { Add "  $($a.Name)  [$(if ($a.NetEnabled) { 'enabled' } else { 'disabled' })]" }
 }
 
-New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
+if ($Out.Contains('"')) { throw 'invalid character in -Out' }
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)    # full path: .NET and Notepad have their own current folder
+New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($Out)) | Out-Null
 [IO.File]::WriteAllLines($Out, $lines, (New-Object Text.UTF8Encoding $true))
-if (-not $NoShow) { Start-Process X:\Windows\System32\notepad.exe -ArgumentList "`"$Out`"" }
+if (-not $NoShow) { Start-Process (Join-Path $env:SystemRoot 'System32\notepad.exe') -ArgumentList "`"$Out`"" }

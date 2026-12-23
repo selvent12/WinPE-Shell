@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -67,6 +68,7 @@
 // STL headers for strings and streams
 #include <string>
 #include <iostream>
+#include <atomic>
 using namespace std;
 
 #endif /* __cplusplus */
@@ -248,7 +250,11 @@ using namespace _com_util;
 
 
 // launch a program or document file
-extern BOOL launch_file(HWND hwnd, LPCTSTR cmd, UINT nCmdShow = SW_SHOWNORMAL, LPCTSTR parameters = NULL);
+extern BOOL launch_file(HWND hwnd, LPCTSTR cmd, UINT nCmdShow = SW_SHOWNORMAL, LPCTSTR parameters = NULL, LPCTSTR directory = NULL);
+
+// full path of a program given only by name ("cmd", "taskmgr.exe") when it is in System32 or in the Windows directory:
+// ShellExecute/CreateProcess would look in the current directory (it can be a folder of a stick) before PATH
+extern bool ResolveSystemProgram(LPCTSTR cmd, LPTSTR path, DWORD cch);
 #ifdef UNICODE
 extern BOOL launch_fileA(HWND hwnd, LPSTR cmd, UINT nCmdShow = SW_SHOWNORMAL, LPCSTR parameters = NULL);
 #else
@@ -361,10 +367,9 @@ protected:
 
 struct Thread {
     Thread()
-        :  _alive(false),
-           _destroy(false)
+        :  _hThread(NULL),
+           _alive(false)
     {
-        _hThread = INVALID_HANDLE_VALUE;
         _evtFinish = CreateEvent(NULL, TRUE, FALSE, NULL);
     }
 
@@ -372,18 +377,21 @@ struct Thread {
     {
         Stop();
 
-        CloseHandle(_evtFinish);
-        CloseHandle(_hThread);
-
-        if (_destroy)
-            delete this;
+        if (_evtFinish)
+            CloseHandle(_evtFinish);
     }
 
     void Start()
     {
         if (!_alive) {
+            if (_hThread)       // an earlier run that has ended
+                CloseHandle(_hThread);
+
             _alive = true;
             _hThread = CreateThread(NULL, 0, ThreadProc, this, 0, NULL);
+
+            if (!_hThread)
+                _alive = false;
         }
     }
 
@@ -391,14 +399,16 @@ struct Thread {
     {
         SetEvent(_evtFinish);
 
-        if (_alive) {
-            {
-                Lock lock(_crit_sect);
-                _alive = false;
-            }
+        {
+            Lock lock(_crit_sect);
+            _alive = false;
+        }
 
-            // wait for finishing
+        // wait for finishing, also when Run() has just returned: the thread still uses this object until it ends
+        if (_hThread) {
             WaitForSingleObject(_hThread, INFINITE);
+            CloseHandle(_hThread);
+            _hThread = NULL;
         }
     }
 
@@ -413,8 +423,7 @@ protected:
 
     HANDLE  _hThread;
     HANDLE  _evtFinish;
-    bool    _alive;
-    bool    _destroy;
+    std::atomic<bool> _alive;
 };
 
 
@@ -726,6 +735,9 @@ struct Variant : public VARIANT {
 };
 
 
+/// length without the terminator from the result of MultiByteToWideChar()/WideCharToMultiByte() with -1 (0 = failed)
+inline int ConvertedLen(int n) {return n > 0 ? n - 1 : 0;}
+
 struct BStr {
     BStr()
     {
@@ -742,7 +754,7 @@ struct BStr {
         WCHAR b[BUFFER_LEN];
 
         if (s)
-            _p = SysAllocStringLen(b, MultiByteToWideChar(CP_ACP, 0, s, -1, b, BUFFER_LEN) - 1);
+            _p = SysAllocStringLen(b, ConvertedLen(MultiByteToWideChar(CP_ACP, 0, s, -1, b, BUFFER_LEN)));
         else
             _p = NULL;
     }
@@ -808,7 +820,7 @@ struct String
     String(LPCSTR s, int l) {assign(s, l);}
     String(const string &other) {assign(other.c_str());}
     String &operator=(LPCSTR s) {assign(s); return *this;}
-    void assign(LPCSTR s) {if (s) {TCHAR b[BUFFER_LEN]; super::assign(b, MultiByteToWideChar(CP_ACP, 0, s, -1, b, BUFFER_LEN) - 1);} else erase();}
+    void assign(LPCSTR s) {if (s) {TCHAR b[BUFFER_LEN]; super::assign(b, ConvertedLen(MultiByteToWideChar(CP_ACP, 0, s, -1, b, BUFFER_LEN)));} else erase();}
     void assign(LPCSTR s, int l) {if (s) {TCHAR b[BUFFER_LEN]; super::assign(b, MultiByteToWideChar(CP_ACP, 0, s, l, b, BUFFER_LEN));} else erase();}
     void assign(const BStr &s) {int l = (int)s.length(); super::assign(s, l);}
 #else
@@ -816,7 +828,7 @@ struct String
     String(LPCWSTR s, int l) {assign(s, l);}
     String(const wstring &other) {assign(other.c_str());}
     String &operator=(LPCWSTR s) {assign(s); return *this;}
-    void assign(LPCWSTR s) {if (s) {char b[BUFFER_LEN]; super::assign(b, WideCharToMultiByte(CP_ACP, 0, s, -1, b, BUFFER_LEN, 0, 0) - 1);} else erase();}
+    void assign(LPCWSTR s) {if (s) {char b[BUFFER_LEN]; super::assign(b, ConvertedLen(WideCharToMultiByte(CP_ACP, 0, s, -1, b, BUFFER_LEN, 0, 0)));} else erase();}
     void assign(LPCWSTR s, int l) {if (s) {char b[BUFFER_LEN]; super::assign(b, WideCharToMultiByte(CP_ACP, 0, s, l, b, BUFFER_LEN, 0, 0));} else erase();}
     void assign(const BStr &s) {int l = (int)s.length(); if (l) {char b[BUFFER_LEN]; super::assign(b, WideCharToMultiByte(CP_ACP, 0, s, l, b, BUFFER_LEN, 0, 0));} else erase();}
 #endif
@@ -831,9 +843,9 @@ struct String
     operator LPCTSTR() const {return c_str();}
 
 #ifdef UNICODE
-    operator string() const {char b[BUFFER_LEN]; return string(b, WideCharToMultiByte(CP_ACP, 0, c_str(), -1, b, BUFFER_LEN, 0, 0) - 1);}
+    operator string() const {char b[BUFFER_LEN]; return string(b, ConvertedLen(WideCharToMultiByte(CP_ACP, 0, c_str(), -1, b, BUFFER_LEN, 0, 0)));}
 #else
-    operator wstring() const {WCHAR b[BUFFER_LEN]; return wstring(b, MultiByteToWideChar(CP_ACP, 0, c_str(), -1, b, BUFFER_LEN) - 1);}
+    operator wstring() const {WCHAR b[BUFFER_LEN]; return wstring(b, ConvertedLen(MultiByteToWideChar(CP_ACP, 0, c_str(), -1, b, BUFFER_LEN)));}
 #endif
 
     LPTSTR str() {return (LPTSTR)data();}   /// return modifyable character string pointer
@@ -841,20 +853,22 @@ struct String
     String &printf(LPCTSTR fmt, ...)
     {
         va_list l;
-        TCHAR b[BUFFER_LEN];
 
         va_start(l, fmt);
-        super::assign(b, _vsntprintf(b, COUNTOF(b), fmt, l));
+        vprintf(fmt, l);
         va_end(l);
 
         return *this;
     }
 
+    // a text that does not fit is cut (the result -1 of _vsntprintf used to become the length to copy)
     String &vprintf(LPCTSTR fmt, va_list l)
     {
         TCHAR b[BUFFER_LEN];
 
-        super::assign(b, _vsntprintf(b, COUNTOF(b), fmt, l));
+        b[0] = '\0';
+        _vsntprintf_s(b, COUNTOF(b), _TRUNCATE, fmt, l);
+        super::assign(b);
 
         return *this;
     }
@@ -862,10 +876,9 @@ struct String
     String &appendf(LPCTSTR fmt, ...)
     {
         va_list l;
-        TCHAR b[BUFFER_LEN];
 
         va_start(l, fmt);
-        super::append(b, _vsntprintf(b, COUNTOF(b), fmt, l));
+        vappendf(fmt, l);
         va_end(l);
 
         return *this;
@@ -875,7 +888,9 @@ struct String
     {
         TCHAR b[BUFFER_LEN];
 
-        super::append(b, _vsntprintf(b, COUNTOF(b), fmt, l));
+        b[0] = '\0';
+        _vsntprintf_s(b, COUNTOF(b), _TRUNCATE, fmt, l);
+        super::append(b);
 
         return *this;
     }
@@ -901,7 +916,8 @@ struct FmtStringA : public string {
         va_list l;
         char b[BUFFER_LEN];
         va_start(l, fmt);
-        _vsnprintf(b, COUNTOF(b), fmt, l);
+        b[0] = '\0';
+        _vsnprintf_s(b, COUNTOF(b), _TRUNCATE, fmt, l);
         string::assign(b);
         va_end(l);
     }
@@ -927,7 +943,7 @@ struct ANS {
         int l = (int)wcslen(s) + 1;
         _str = (LPSTR) malloc(2 * l);
 
-        if (WideCharToMultiByte(CP_ACP, 0, s, -1, _str, 2 * l, 0, 0) <= 0)
+        if (_str && WideCharToMultiByte(CP_ACP, 0, s, -1, _str, 2 * l, 0, 0) <= 0)
             *_str = '\0';
     }
 
@@ -978,18 +994,23 @@ String get_windows_version_str();
 
 /// link dynamicly to functions by using GetModuleHandle() and GetProcAddress()
 template<typename FCT> struct DynamicFct {
+    // GetProcAddress(NULL, ...) would search the .exe itself
     DynamicFct(LPCTSTR moduleName, UINT ordinal)
+        :  _fct(NULL)
     {
         HMODULE hModule = GetModuleHandle(moduleName);
 
-        _fct = (FCT) GetProcAddress(hModule, MAKEINTRESOURCEA(ordinal));
+        if (hModule)
+            _fct = (FCT) GetProcAddress(hModule, MAKEINTRESOURCEA(ordinal));
     }
 
     DynamicFct(LPCTSTR moduleName, LPCSTR name)
+        :  _fct(NULL)
     {
         HMODULE hModule = GetModuleHandle(moduleName);
 
-        _fct = (FCT) GetProcAddress(hModule, name);
+        if (hModule)
+            _fct = (FCT) GetProcAddress(hModule, name);
     }
 
     FCT operator*() const {return _fct;}
@@ -1000,19 +1021,21 @@ protected:
 };
 
 
-/// link dynamicly to functions by using LoadLibrary() and GetProcAddress()
+/// link dynamicly to functions by using LoadLibrary() and GetProcAddress(); system DLLs only
 template<typename FCT> struct DynamicLoadLibFct {
     DynamicLoadLibFct(LPCTSTR moduleName, UINT ordinal)
+        :  _fct(NULL)
     {
-        _hModule = LoadLibrary(moduleName);
+        _hModule = LoadLibraryEx(moduleName, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (_hModule) {
             _fct = (FCT)GetProcAddress(_hModule, MAKEINTRESOURCEA(ordinal));
         }
     }
 
     DynamicLoadLibFct(LPCTSTR moduleName, LPCSTR name)
+        :  _fct(NULL)
     {
-        _hModule = LoadLibrary(moduleName);
+        _hModule = LoadLibraryEx(moduleName, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (_hModule) {
             _fct = (FCT)GetProcAddress(_hModule, name);
         }

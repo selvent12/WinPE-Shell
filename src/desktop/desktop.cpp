@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -33,6 +34,7 @@
 
 #include "../taskbar/desktopbar.h"
 #include "../taskbar/taskbar.h" // for PM_GET_LAST_ACTIVE
+#include "../../common/bootstick.h"
 #include <vector>
 
 static DWORD WINAPI ShellExitGuard(LPVOID);   // "Restart shell" (defined with the desktop menu entries)
@@ -65,6 +67,20 @@ static BOOL CALLBACK SwitchDesktopEnumFct(HWND hwnd, LPARAM lparam)
 #define DEF_IGNORE_WINDOW_TITLES TEXT("")
 #define DEF_IGNORE_WINDOW_CLASSES TEXT(";#32768;tooltips_class32;ApplicationFrameWindow;Windows.UI.Core.CoreWindow")
 
+// exact entry of a ";a;b;c" list: find() also matched parts of a name, and every window without a title
+bool WpsListHasToken(const String &list, LPCTSTR name)
+{
+    if (!*name) return false;
+    size_t l = _tcslen(name);
+    for (size_t b = 0; b <= list.length();) {
+        size_t e = list.find(TEXT(';'), b);
+        if (e == string_t::npos) e = list.length();
+        if (e - b == l && !list.compare(b, l, name)) return true;
+        b = e + 1;
+    }
+    return false;
+}
+
 static BOOL IsIgnoredWindow(HWND hwnd)
 {
     String ignore_window_titles = JCFG2_DEF("JS_HOTKEY", "IGNORE_WINDOW_TITLES", TEXT("")).ToString();
@@ -73,13 +89,13 @@ static BOOL IsIgnoredWindow(HWND hwnd)
     TCHAR strbuffer[BUFFER_LEN] = { 0 };
     if (!GetWindowText(hwnd, strbuffer, BUFFER_LEN))
         strbuffer[0] = '\0';
-    if (!ignore_window_titles.empty() && ignore_window_titles.find(strbuffer) != string_t::npos) {
+    if (WpsListHasToken(ignore_window_titles, strbuffer)) {
         return TRUE;
     }
     LOG(strbuffer);
     if (!GetClassName(hwnd, strbuffer, BUFFER_LEN))
         strbuffer[0] = '\0';
-    if (!ignore_window_classes.empty() && ignore_window_classes.find(strbuffer) != string_t::npos) {
+    if (WpsListHasToken(ignore_window_classes, strbuffer)) {
         return TRUE;
     }
     LOG(strbuffer);
@@ -98,8 +114,8 @@ static BOOL CALLBACK MinimizeWindowEnumFct(HWND hwnd, LPARAM lparam)
         if (IsIgnoredWindow(hwnd)) return TRUE;
         RECT rect;
         if (GetWindowRect(hwnd, &rect)) {
-            if (rect.right > 0 && rect.bottom > 0 &&
-                rect.right > rect.left && rect.bottom > rect.top) {
+            // a monitor left of or above the main one has negative coordinates
+            if (rect.right > rect.left && rect.bottom > rect.top) {
                 minimized.push_back(MinimizeStruct(hwnd, style));
             }
         }
@@ -114,6 +130,11 @@ static void ToggleWindows(list<MinimizeStruct> *windows, int flag)
     if (windows->empty()) return;
     for (list<MinimizeStruct>::const_reverse_iterator it = windows->rbegin();
     it != windows->rend(); ++it) {
+        if (IsHungAppWindow(it->first)) {   // ShowWindow would wait for it and block the taskbar
+            ShowWindowAsync(it->first, flag == SW_SHOWMINIMIZED ? SW_SHOWMINNOACTIVE :
+                            it->second & WS_MAXIMIZE ? SW_MAXIMIZE : SW_RESTORE);
+            continue;
+        }
         if (flag == SW_SHOWMINIMIZED) {
             rc = ShowWindow(it->first, SW_SHOWMINNOACTIVE);
             if (rc == FALSE) {  //Some apps like TaskManager can't be minimized by ShowWindowAsync()
@@ -255,6 +276,8 @@ DesktopWindow::DesktopWindow(HWND hwnd)
 {
     _pShellView = NULL;
     _pFolderView = NULL;
+    _hSHNotify = 0;
+    _pDesktopShellView = NULL;
     _hAccel = LoadAccelerators(g_Globals._hInstance, MAKEINTRESOURCE(IDA_DESKTOP));
 }
 
@@ -333,10 +356,15 @@ HWND DesktopWindow::Create()
 
 #define WM_SHNOTIFY  (WM_USER+0x1)
 
+// size of the main display the desktop was made for: set at the start, so that the first change is noticed as well
+static LPARAM s_lastSize = 0;
+
 LRESULT DesktopWindow::Init(LPCREATESTRUCT pcs)
 {
     if (super::Init(pcs))
         return 1;
+
+    s_lastSize = MAKELPARAM(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
 
     HRESULT hr = GetDesktopFolder()->CreateViewObject(_hwnd, IID_IShellView, (void **)&_pShellView);
     /* also possible:
@@ -419,7 +447,7 @@ LRESULT DesktopWindow::Init(LPCREATESTRUCT pcs)
     }
 
     SHChangeNotifyEntry ps;
-    LPITEMIDLIST pidlDesktop;
+    LPITEMIDLIST pidlDesktop = NULL;
     SHGetSpecialFolderLocation(NULL, CSIDL_DESKTOP, &pidlDesktop);
     ps.pidl = pidlDesktop;
     ps.fRecursive = FALSE;
@@ -429,6 +457,7 @@ LRESULT DesktopWindow::Init(LPCREATESTRUCT pcs)
     }
     _hSHNotify = SHChangeNotifyRegister(_hwnd, fSources,
                                         SHCNE_CREATE | SHCNE_MKDIR, WM_SHNOTIFY, 1, &ps);
+    CoTaskMemFree(pidlDesktop);
 
     // create the explorer bar
     if (!JCFG_NOTASKBAR()) {
@@ -471,7 +500,8 @@ void DesktopWindow::ProcessHotKey(int id_hotkey)
         break;
 
     case IDHK_RUN:
-        ShowLaunchDialog(_hwnd);
+        if (!WpsNoRun())
+            ShowLaunchDialog(_hwnd);
         break;
 
     case IDHK_DESKTOP:
@@ -566,9 +596,9 @@ typedef struct {
 
 static void GetDisplayNameFromPIDL(LPITEMIDLIST pidl)
 {
-    SHFILEINFO psfi;
-    TCHAR buffer[MAX_PATH];
-    SHGetPathFromIDList(pidl, buffer);
+    SHFILEINFO psfi = { 0 };
+    TCHAR buffer[MAX_PATH] = { 0 };
+    if (!SHGetPathFromIDList(pidl, buffer)) return;
     _log_(buffer);
     SHGetFileInfo(buffer, 0, &psfi, sizeof(psfi), SHGFI_DISPLAYNAME);
     _log_(psfi.szDisplayName);
@@ -579,6 +609,7 @@ static void GetDisplayNameFromPIDL(LPITEMIDLIST pidl)
 //make it be renaming in the position where contextmenu showed.
 void DesktopWindow::NotificationReceipt(WPARAM wparam, LPARAM lparam)
 {
+    if (!_pDesktopShellView || !_pShellView || !wparam) return;     // no desktop view, or already gone
     POINT pt = _pDesktopShellView->GetMenuCursorPos();
     if (pt.x == -1) return;
 
@@ -628,12 +659,10 @@ LRESULT DesktopWindow::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
         MoveWindow(_hwnd, 0, 0, LOWORD(lparam), HIWORD(lparam), TRUE);
         MoveWindow(g_Globals._hwndShellView, 0, 0, LOWORD(lparam), HIWORD(lparam), TRUE);
         MoveWindow(_desktopBar, 0, HIWORD(lparam) - DESKTOPBARBAR_HEIGHT, LOWORD(lparam), DESKTOPBARBAR_HEIGHT, TRUE);
-        SendMessage(g_Globals._hwndShellView, WM_DISPLAYCHANGE, LOWORD(lparam), HIWORD(lparam));
+        SendMessage(g_Globals._hwndShellView, WM_DISPLAYCHANGE, wparam, lparam);
         // a resolution change of the main display (Display window, or a program that switches the mode itself)
         // leaves black squares in the icons of the desktop and the taskbar (PC test 2026-11-27, 4K -> Full HD);
         // a shell restart redraws them. Debounced: several changes in a row (a layout apply) give one restart.
-        static LPARAM s_lastSize = 0;
-        if (!s_lastSize) s_lastSize = MAKELPARAM(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         if (lparam != s_lastSize && JCFG2_DEF("JS_DESKTOP", "restart_on_resolution_change", true).ToBool()) {
             _log_(FmtString(TEXT("WinPE-Shell: resolution %ux%u -> %ux%u, shell restart in 2 s"),
                             LOWORD(s_lastSize), HIWORD(s_lastSize), LOWORD(lparam), HIWORD(lparam)));
@@ -720,7 +749,7 @@ LRESULT DesktopWindow::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
         if (hwnd) {
             int rc = TranslateAccelerator(g_Globals._hwndShellView, _hAccel, lpmsg);
             if (rc != 0) return true;
-            return _pShellView->TranslateAccelerator(lpmsg) == S_OK;
+            return _pShellView && _pShellView->TranslateAccelerator(lpmsg) == S_OK;
         }
         return false;
     }
@@ -1090,6 +1119,7 @@ DesktopShellView::DesktopShellView(HWND hwnd, IShellView *pShellView)
 
     _hbmWallp = NULL;
     _hbrWallp = NULL;
+    _szBMPName[0] = '\0';
     SetRect(&_rcWp, 0, 0, 0, 0);
     SetRect(&_rcBitmapWp, 0, 0, 0, 0);
     InitializeCriticalSection(&wpcs);
@@ -1100,9 +1130,13 @@ DesktopShellView::DesktopShellView(HWND hwnd, IShellView *pShellView)
 }
 
 
+static void DestroyMonitorWallpapers();     // windows of the other monitors (below)
+
 DesktopShellView::~DesktopShellView()
 {
     if (s_deskShellView == _pShellView) s_deskShellView = NULL;
+    DestroyMonitorWallpapers();
+    DeleteCriticalSection(&wpcs);
     if (_hbmWallp) {
         DeleteObject(_hbmWallp);
         _hbmWallp = NULL;
@@ -1320,7 +1354,8 @@ static HBITMAP LoadAnImage(LPCTSTR szFileName)
     IStream *pIStream = NULL;
     HGLOBAL hGB;
     HANDLE hFile;
-    DWORD dwFileSize, dwRead;
+    LARGE_INTEGER fileSize;
+    DWORD dwFileSize, dwRead = 0;
 
     // Read file in memory
     hFile = CreateFile(szFileName, GENERIC_READ, FILE_SHARE_READ,
@@ -1328,14 +1363,20 @@ static HBITMAP LoadAnImage(LPCTSTR szFileName)
     if (hFile == INVALID_HANDLE_VALUE) {
         return NULL;
     }
-    dwFileSize = GetFileSize(hFile, NULL);
-    hGB = GlobalAlloc(GPTR, dwFileSize);
-    if (!hGB) {
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0 || fileSize.QuadPart > 256 * 1024 * 1024) {
         CloseHandle(hFile);
         return NULL;
     }
-    ReadFile(hFile, (LPVOID)hGB, dwFileSize, &dwRead, NULL);
+    dwFileSize = fileSize.LowPart;
+    hGB = GlobalAlloc(GMEM_MOVEABLE, dwFileSize);       // CreateStreamOnHGlobal needs a movable block
+    LPVOID data = hGB ? GlobalLock(hGB) : NULL;
+    BOOL ok = data && ReadFile(hFile, data, dwFileSize, &dwRead, NULL) && dwRead == dwFileSize;
+    if (data) GlobalUnlock(hGB);
     CloseHandle(hFile);
+    if (!ok) {
+        if (hGB) GlobalFree(hGB);
+        return NULL;
+    }
 
     CreateStreamOnHGlobal(hGB, false, &pIStream);
     if (!pIStream) {
@@ -1353,12 +1394,15 @@ static HBITMAP LoadAnImage(LPCTSTR szFileName)
     pIStream->Release();
     GlobalFree(hGB);
 
-    HBITMAP hbmp = 0;
-    pIPic->get_Handle((unsigned int*)&hbmp);
+    // the handle is 32 bits wide (OLE_HANDLE), an icon or a metafile is not a bitmap
+    OLE_HANDLE handle = 0;
+    SHORT type = PICTYPE_UNINITIALIZED;
+    HBITMAP hretbmp = 0;
 
     // Copy the image. Necessary, because upon pIPic's release,
-    // the handle is destroyed.
-    HBITMAP hretbmp = (HBITMAP)CopyImage(hbmp, IMAGE_BITMAP, 0, 0, LR_COPYRETURNORG);
+    // the handle is destroyed (so never the original, as LR_COPYRETURNORG allows).
+    if (SUCCEEDED(pIPic->get_Type(&type)) && type == PICTYPE_BITMAP && SUCCEEDED(pIPic->get_Handle(&handle)) && handle)
+        hretbmp = (HBITMAP)CopyImage((HBITMAP)LongToHandle((LONG)handle), IMAGE_BITMAP, 0, 0, 0);
     pIPic->Release();
     return hretbmp;
 }
@@ -1431,7 +1475,8 @@ static String ResolveWallpaperPath()
     std::wstring marker = JCFG2_DEF("JS_DESKTOP", "wallpaper_marker", TEXT("")).ToString(std::wstring());
     if (marker.empty()) marker = JCFG2_DEF("JS_STARTMENU", "extra_folders_marker", TEXT("")).ToString(std::wstring());
     while (!marker.empty() && (marker[0] == L'\\' || marker[0] == L'/')) marker.erase(0, 1);
-    UINT oldMode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // no "insert a disk" boxes
+    DWORD oldMode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &oldMode);  // no "insert a disk" boxes
     std::wstring found;
     for (size_t i = 0; i < v.size() && found.empty(); i++) {
         std::wstring p = v[i].ToString(std::wstring());
@@ -1443,9 +1488,7 @@ static String ResolveWallpaperPath()
             for (int d = 2; d < 26 && found.empty(); d++) {          // C: .. Z:
                 if (!(drives & (1u << d))) continue;
                 wchar_t root[4] = {(wchar_t)(L'A' + d), L':', L'\\', 0};
-                UINT t = GetDriveTypeW(root);
-                if (t != DRIVE_FIXED && t != DRIVE_REMOVABLE && t != DRIVE_RAMDISK) continue;
-                if (!marker.empty() && GetFileAttributesW((std::wstring(root) + marker).c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+                if (!StickOrSystemDrive(root[0], marker.c_str())) continue;
                 std::wstring f = std::wstring(root, 2) + p.substr(2);
                 DWORD a = GetFileAttributesW(f.c_str());
                 if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) found = f;
@@ -1455,7 +1498,7 @@ static String ResolveWallpaperPath()
             if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) found = p;
         }
     }
-    SetErrorMode(oldMode);
+    SetThreadErrorMode(oldMode, NULL);
     if (!found.empty()) LOG((TEXT("wallpaper: ") + found).c_str());
     return String(found.c_str());
 }
@@ -1580,6 +1623,12 @@ void MonWpUpdate(HBITMAP src, int sw, int sh, int style)
 }
 }   // namespace
 
+static void DestroyMonitorWallpapers()
+{
+    for (HWND h : g_monWp) DestroyWindow(h);
+    g_monWp.clear();
+}
+
 LRESULT DesktopShellView::LoadWallpaper(BOOL fInitial)
 {
     EnterCriticalSection(&wpcs);
@@ -1597,8 +1646,9 @@ LRESULT DesktopShellView::LoadWallpaper(BOOL fInitial)
 
         String wallpaper_path = ResolveWallpaperPath();
         _fStyleWallp = JCFG2("JS_DESKTOP", "wallpaperstyle").ToInt();
-        ExpandEnvironmentStrings(wallpaper_path, _szBMPName, MAX_PATH);
-        int x, y;
+        DWORD len = ExpandEnvironmentStrings(wallpaper_path, _szBMPName, MAX_PATH);
+        if (!len || len > MAX_PATH) _szBMPName[0] = '\0';
+        int x = 0, y = 0;
         _hbmWallp = SHLoadDIBitmap(_szBMPName, &x, &y);
         // the picture really shown, for Personalize (SPI_GETDESKWALLPAPER still names the WinPE default)
         RegSetKeyValue(HKEY_CURRENT_USER, DESKVIEW_KEY, TEXT("wallpaper"), REG_SZ, _szBMPName, (DWORD)((lstrlen(_szBMPName) + 1) * sizeof(TCHAR)));
@@ -1704,7 +1754,7 @@ LRESULT DesktopShellView::WndProc(UINT nmsg, WPARAM wparam, LPARAM lparam)
     switch (nmsg) {
     case WM_DESTROY:
         if (_hwndListView) RevokeDragDrop(_hwndListView);   // releases DesktopDropTarget and the view's drop target
-        break;
+        return super::WndProc(nmsg, wparam, lparam);        // the shell view has its own clean up
     case WM_TIMER: {
         UINT tid = (UINT)wparam;
         if (tid == ID_TIMER_ADJUST_ICONPOSITION) {
@@ -1912,6 +1962,7 @@ static bool IsSubmenuCommand(HMENU hmenu, UINT id)
 
 static HRESULT DoInvokeCommand(HWND hwnd, IContextMenu *pcm, UINT idCmd)
 {
+    if (!pcm || idCmd < FCIDM_SHVIEWFIRST) return E_INVALIDARG;
     static char sDesktopPath[MAX_PATH + 1] = {0};
     if (sDesktopPath[0] == '\0') {
         SHGetSpecialFolderPathA(0, sDesktopPath, CSIDL_DESKTOPDIRECTORY, FALSE);
@@ -1961,7 +2012,7 @@ HRESULT CreateDefaultContextMenu(HWND hwnd, IContextMenu **ppcm, HKEY *aKeys, UI
     dcm.hwnd = hwnd;
     dcm.pcmcb = NULL;
     dcm.pidlFolder = NULL;
-    dcm.psf = DesktopFolder().get();
+    dcm.psf = GetDesktopFolder();
     dcm.cidl = 0;
     dcm.apidl = NULL;
     dcm.cKeys = cKeys;
@@ -1981,7 +2032,7 @@ HMENU DesktopShellView::GetShellViewContextMenu()
         return NULL;
     }
 
-    HRESULT hr = -1;
+    HRESULT hr = E_FAIL;
     String cm = JCFG2_DEF("JS_DESKTOP", "ContextMenu", TEXT("")).ToString();
     if (cm.empty()) {
         hr = _pShellView->GetItemObject(SVGIO_BACKGROUND, IID_IContextMenu, (LPVOID *)&pcm);
@@ -2030,6 +2081,8 @@ HMENU DesktopShellView::GetWinXNewContextMenu()
 
     AddClassKeyToArray(menukey.c_str(), hKeys, &cKeys);
     HRESULT hr = CreateDefaultContextMenu(_hwnd, &pcm, hKeys, cKeys);
+    for (UINT i = 0; i < cKeys; i++)    // the menu has its own copies
+        RegCloseKey(hKeys[i]);
     if (FAILED(hr)) {
         DestroyMenu(hmenu);
         return NULL;
@@ -2208,11 +2261,12 @@ bool WpsRunCommand(HWND hwnd, const string_t &cmd, const string_t &params, const
 {
     if (cmd.empty())
         return false;
+    TCHAR program[MAX_PATH];
     SHELLEXECUTEINFO sei = { 0 };
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
     sei.hwnd = hwnd;
-    sei.lpFile = cmd.c_str();
+    sei.lpFile = ResolveSystemProgram(cmd.c_str(), program, COUNTOF(program)) ? program : cmd.c_str();
     sei.lpParameters = params.empty() ? NULL : params.c_str();
     sei.lpDirectory = dir;
     sei.nShow = SW_SHOWNORMAL;
@@ -2236,6 +2290,11 @@ bool WpsRunCommand(HWND hwnd, const string_t &cmd, const string_t &params, const
     return true;
 }
 
+bool WpsNoRun()
+{
+    return JCFG2_DEF("JS_STARTMENU", "norun", false).ToBool(false) || SHRestricted(REST_NORUN);
+}
+
 // a { "command": "...", "parameters": "..." } object of the configuration (JS_HOTKEY.printscreen, ...)
 bool WpsRunConfigured(HWND hwnd, const TCHAR *section, const TCHAR *key)
 {
@@ -2257,6 +2316,7 @@ HRESULT DesktopShellView::DoDesktopContextMenu(int x, int y)
     
     hmenuSV = GetShellViewContextMenu();
     if (!hmenuSV) {
+        _pcmMap.clear();        // pointers to the objects on this stack
         return S_FALSE;
     }
     _cm_ifs = cmSV_ifs;
@@ -2272,6 +2332,7 @@ HRESULT DesktopShellView::DoDesktopContextMenu(int x, int y)
             _pcmMap.clear();
             SetContextMenuSite(_cm_ifs._pctxmenu, NULL);
             _cm_ifs._pctxmenu->Release();
+            _cm_ifs.reset();    // the window procedure forwards menu messages to it
             if (cmNew_ifs._pctxmenu) cmNew_ifs._pctxmenu->Release();
             DestroyMenu(hmenuSV);
             return S_FALSE;
@@ -2309,7 +2370,7 @@ HRESULT DesktopShellView::DoDesktopContextMenu(int x, int y)
         IContextMenu *pcm = _cm_ifs._pctxmenu;
         String menuname;
         WCHAR namebuffer[MAX_PATH + 1] = { 0 };
-        if (idCmd >= FCIDM_WINXNEW) {
+        if (idCmd >= FCIDM_WINXNEW && cmNew_ifs._pctxmenu) {
             pcm = cmNew_ifs._pctxmenu;
             idCmd -= FCIDM_WINXNEW;
         }
@@ -2328,6 +2389,7 @@ HRESULT DesktopShellView::DoDesktopContextMenu(int x, int y)
     _pcmMenuMap.clear();
     SetContextMenuSite(_cm_ifs._pctxmenu, NULL);   // the site holds a reference to the view
     _cm_ifs._pctxmenu->Release();
+    _cm_ifs.reset();
     if (cmNew_ifs._pctxmenu) cmNew_ifs._pctxmenu->Release();
 
     DestroyMenu(hmenu);

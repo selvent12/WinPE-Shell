@@ -190,7 +190,7 @@ static BOOL IpFindAdapter(const wchar_t *key, IpAd *ad)
         wchar_t mac[24];
         if (p->IfType == IF_TYPE_SOFTWARE_LOOPBACK || p->IfType == IF_TYPE_TUNNEL) continue;
         MacStr(p, mac, _countof(mac));
-        if ((!*end && idx == p->IfIndex) || (mac[0] && MacEqual(mac, key)) || (p->FriendlyName && !_wcsicmp(p->FriendlyName, key))) {
+        if ((key[0] && !*end && idx > 0 && idx == p->IfIndex) || (mac[0] && MacEqual(mac, key)) || (p->FriendlyName && !_wcsicmp(p->FriendlyName, key))) {
             FillAd(p, ad);
             found = TRUE;
         }
@@ -260,28 +260,31 @@ static void IpRead(const IpAd *ad, IpSet *s)
     if (GetIpInterfaceEntry(&row) == NO_ERROR) { s->autoMetric = row.UseAutomaticMetric; s->metric = row.Metric; }
 }
 
+/* settings as text for the log and "net ip show"; a longer text is cut, never an error */
+#define DESC_CCH 1024
+static void Cat(wchar_t *o, size_t cch, const wchar_t *t) { wcsncat_s(o, cch, t, _TRUNCATE); }
 static void IpDescribe(const IpSet *s, wchar_t *o, size_t cch)
 {
     wchar_t a[24], b[24];
     int i;
     o[0] = 0;
-    if (s->dhcp) wcscat_s(o, cch, L"IP=dhcp");
+    if (s->dhcp) Cat(o, cch, L"IP=dhcp");
     else for (i = 0; i < s->nIp; i++) {
         wchar_t one[64];
         IpStr(s->ip[i], a, _countof(a));
         _snwprintf_s(one, _countof(one), _TRUNCATE, L"%s%s/%d", i ? L"," : L"IP=", a, PrefixFromMask(s->mask[i]));
-        wcscat_s(o, cch, one);
+        Cat(o, cch, one);
     }
     for (i = 0; i < s->nGw; i++) {
         wchar_t one[64];
         IpStr(s->gw[i], b, _countof(b));
         _snwprintf_s(one, _countof(one), _TRUNCATE, L"%s%s:%lu", i ? L"," : L" gateway=", b, s->gwMetric[i]);
-        wcscat_s(o, cch, one);
+        Cat(o, cch, one);
     }
-    if (s->dnsAuto) wcscat_s(o, cch, L" DNS=auto");
-    else for (i = 0; i < s->nDns; i++) { IpStr(s->dns[i], a, _countof(a)); wcscat_s(o, cch, i ? L"," : L" DNS="); wcscat_s(o, cch, a); }
-    if (!s->autoMetric) { wchar_t one[32]; _snwprintf_s(one, _countof(one), _TRUNCATE, L" metric=%lu", s->metric); wcscat_s(o, cch, one); }
-    if (s->suffix[0]) { wcscat_s(o, cch, L" suffix="); wcscat_s(o, cch, s->suffix); }
+    if (s->dnsAuto) Cat(o, cch, L" DNS=auto");
+    else for (i = 0; i < s->nDns; i++) { IpStr(s->dns[i], a, _countof(a)); Cat(o, cch, i ? L"," : L" DNS="); Cat(o, cch, a); }
+    if (!s->autoMetric) { wchar_t one[32]; _snwprintf_s(one, _countof(one), _TRUNCATE, L" metric=%lu", s->metric); Cat(o, cch, one); }
+    if (s->suffix[0]) { Cat(o, cch, L" suffix="); Cat(o, cch, s->suffix); }
 }
 
 /* ======================================================================================================== */
@@ -308,7 +311,9 @@ static BOOL IpCheck(HWND owner, const IpAd *ad, const IpSet *s)
         for (i = 0; i < s->nIp; i++) {
             DWORD ip = s->ip[i], m = s->mask[i], first = ip >> 24;
             int p = PrefixFromMask(m);
+            int j;
             IpStr(ip, a, _countof(a));
+            for (j = 0; j < i; j++) if (s->ip[j] == ip) IPCHECK_ISSUE(CK_ERROR, L"The IP address %s is already in the list.", a);
             if (!m) IPCHECK_ISSUE(CK_ERROR, L"You must enter a subnet mask for the IP address %s.", a);
             if (p < 0) IPCHECK_ISSUE(CK_ERROR, L"The subnet mask entered for %s is not valid. Please enter a valid subnet mask.", a);
             if (first == 127) IPCHECK_ISSUE(CK_ERROR, L"IP addresses starting with 127 are not valid because they are reserved for loopback addresses. Specify some other valid value between 1 and 223 for the first field.");
@@ -326,9 +331,11 @@ static BOOL IpCheck(HWND owner, const IpAd *ad, const IpSet *s)
                     const SOCKADDR_IN *sa = (const SOCKADDR_IN *)u->Address.lpSockaddr;
                     if (!sa || sa->sin_family != AF_INET) continue;
                     for (i = 0; i < s->nIp; i++) if (ntohl(sa->sin_addr.s_addr) == s->ip[i]) {
+                        wchar_t other[96];      /* the name is inside buf */
                         IpStr(s->ip[i], a, _countof(a));
+                        wcsncpy_s(other, _countof(other), p->FriendlyName ? p->FriendlyName : L"", _TRUNCATE);
                         free(buf);
-                        IPCHECK_ISSUE(CK_ERROR, L"The IP address %s you have entered for this network adapter is already assigned to another adapter (%s). Please enter another address.", a, p->FriendlyName ? p->FriendlyName : L"");
+                        IPCHECK_ISSUE(CK_ERROR, L"The IP address %s you have entered for this network adapter is already assigned to another adapter (%s). Please enter another address.", a, other);
                     }
                 }
             }
@@ -339,6 +346,8 @@ static BOOL IpCheck(HWND owner, const IpAd *ad, const IpSet *s)
             DWORD g = s->gw[i];
             IpStr(g, b, _countof(b));
             if ((g >> 24) == 0 || (g >> 24) == 127 || (g >> 24) >= 224) IPCHECK_ISSUE(CK_ERROR, L"The default gateway %s is not a valid address.", b);
+            for (j = 0; j < i; j++) if (s->gw[j] == g) IPCHECK_ISSUE(CK_ERROR, L"The default gateway %s is already in the list.", b);
+            if (s->gwMetric[i] > 9999) IPCHECK_ISSUE(CK_ERROR, L"The metric of the default gateway %s must be a number between 1 and 9999.", b);
             for (j = 0; j < s->nIp; j++) if ((g & s->mask[j]) == (s->ip[j] & s->mask[j])) ok = 1;
             if (!ok) IPCHECK_ISSUE(CK_ASK, L"The default gateway %s is not on the same network segment (subnet) that is defined by the IP address and subnet mask.\n\nDo you want to save this configuration?", b);
         }
@@ -349,6 +358,9 @@ static BOOL IpCheck(HWND owner, const IpAd *ad, const IpSet *s)
         if ((s->dns[i] >> 24) == 0 || (s->dns[i] >> 24) == 127 || (s->dns[i] >> 24) >= 224) IPCHECK_ISSUE(CK_ERROR, L"The DNS server address %s is not valid.", a);
         for (j = 0; j < i; j++) if (s->dns[j] == s->dns[i]) IPCHECK_ISSUE(CK_ERROR, L"The DNS server %s is already in the list.", a);
     }
+    if (!s->autoMetric && (s->metric < 1 || s->metric > 9999)) IPCHECK_ISSUE(CK_ERROR, L"The interface metric must be a number between 1 and 9999.");
+    for (i = 0; s->suffix[i]; i++)
+        if (s->suffix[i] <= L' ' || s->suffix[i] == L'"') IPCHECK_ISSUE(CK_ERROR, L"The DNS suffix contains characters that are not valid.");
     for (i = 0; i < (s->dhcp ? 0 : s->nIp); i++)
         if ((s->ip[i] >> 16) == 0xA9FE) {   /* 169.254.x.x */
             IpStr(s->ip[i], a, _countof(a));
@@ -403,7 +415,7 @@ static BOOL ApplyDns(const IpAd *ad, const IpSet *s)
     {
         wchar_t args[300];
         if (s->dnsAuto || !s->nDns) {
-            _snwprintf_s(args, _countof(args), _TRUNCATE, L"interface ipv4 set dnsservers name=%lu source=dhcp", ad->ifIndex);
+            _snwprintf_s(args, _countof(args), _TRUNCATE, L"interface ipv4 set dnsservers name=%lu source=%s", ad->ifIndex, s->dnsAuto ? L"dhcp" : L"static address=none");
             return Netsh(args) == 0;
         }
         for (i = 0; i < s->nDns; i++) {
@@ -419,7 +431,7 @@ static BOOL ApplyDns(const IpAd *ad, const IpSet *s)
 /* returns 0, or an error text in err */
 static int IpApply(const IpAd *ad, const IpSet *s, wchar_t *err, size_t cch)
 {
-    wchar_t args[400], a[24], m[24], g[24], desc[600];
+    wchar_t args[400], a[24], m[24], g[24], desc[DESC_CCH];
     int i;
     MIB_IPINTERFACE_ROW row;
     err[0] = 0;
@@ -502,20 +514,7 @@ static int IpApply(const IpAd *ad, const IpSet *s, wchar_t *err, size_t cch)
 
 static BOOL StickIni(wchar_t *path, size_t cch)
 {
-    DWORD drives = GetLogicalDrives();
-    int d;
-    for (d = 2; d < 26; d++) {
-        wchar_t root[4] = { (wchar_t)(L'A' + d), L':', L'\\', 0 }, marker[MAX_PATH];
-        UINT t;
-        if (!(drives & (1u << d))) continue;
-        t = GetDriveTypeW(root);
-        if (t != DRIVE_REMOVABLE && t != DRIVE_FIXED) continue;
-        _snwprintf_s(marker, _countof(marker), _TRUNCATE, L"%sMyPE\\mype-stick", root);
-        if (GetFileAttributesW(marker) == INVALID_FILE_ATTRIBUTES) continue;
-        _snwprintf_s(path, cch, _TRUNCATE, L"%sMyPE\\config\\network.ini", root);
-        return TRUE;
-    }
-    return FALSE;
+    return UiStickFile(L"network.ini", path, cch);
 }
 
 static BOOL StickHas(const IpAd *ad)
@@ -555,6 +554,7 @@ static BOOL StickSave(const IpAd *ad, const IpSet *s, BOOL keep, wchar_t *err, s
 {
     wchar_t ini[MAX_PATH], tmp[MAX_PATH + 8], dir[MAX_PATH], v[600], a[24], m[24];
     int i;
+    BOOL ok = TRUE;
     err[0] = 0;
     if (!ad->mac[0]) { wcsncpy_s(err, cch, L"This adapter has no MAC address.", _TRUNCATE); return FALSE; }
     if (!StickIni(ini, _countof(ini))) {
@@ -571,7 +571,7 @@ static BOOL StickSave(const IpAd *ad, const IpSet *s, BOOL keep, wchar_t *err, s
     } else DeleteFileW(tmp);
     WritePrivateProfileStringW(ad->mac, NULL, NULL, tmp);
     if (keep) {
-        WritePrivateProfileStringW(ad->mac, L"name", ad->name, tmp);
+        ok = WritePrivateProfileStringW(ad->mac, L"name", ad->name, tmp);
         v[0] = 0;
         if (s->dhcp) wcscpy_s(v, _countof(v), L"dhcp");
         else for (i = 0; i < s->nIp; i++) {
@@ -580,7 +580,7 @@ static BOOL StickSave(const IpAd *ad, const IpSet *s, BOOL keep, wchar_t *err, s
             _snwprintf_s(one, _countof(one), _TRUNCATE, L"%s%s/%s", i ? L"," : L"", a, m);
             wcscat_s(v, _countof(v), one);
         }
-        WritePrivateProfileStringW(ad->mac, L"ip", v, tmp);
+        ok = WritePrivateProfileStringW(ad->mac, L"ip", v, tmp) && ok;
         v[0] = 0;
         for (i = 0; i < s->nGw; i++) {
             wchar_t one[64];
@@ -588,14 +588,20 @@ static BOOL StickSave(const IpAd *ad, const IpSet *s, BOOL keep, wchar_t *err, s
             _snwprintf_s(one, _countof(one), _TRUNCATE, L"%s%s:%lu", i ? L"," : L"", a, s->gwMetric[i]);
             wcscat_s(v, _countof(v), one);
         }
-        WritePrivateProfileStringW(ad->mac, L"gateway", v, tmp);
+        ok = WritePrivateProfileStringW(ad->mac, L"gateway", v, tmp) && ok;
         v[0] = 0;
         if (s->dnsAuto) wcscpy_s(v, _countof(v), L"auto");
         else for (i = 0; i < s->nDns; i++) { IpStr(s->dns[i], a, _countof(a)); if (v[0]) wcscat_s(v, _countof(v), L","); wcscat_s(v, _countof(v), a); }
-        WritePrivateProfileStringW(ad->mac, L"dns", v, tmp);
+        ok = WritePrivateProfileStringW(ad->mac, L"dns", v, tmp) && ok;
         if (s->autoMetric) wcscpy_s(v, _countof(v), L"auto"); else _snwprintf_s(v, _countof(v), _TRUNCATE, L"%lu", s->metric);
-        WritePrivateProfileStringW(ad->mac, L"metric", v, tmp);
-        WritePrivateProfileStringW(ad->mac, L"suffix", s->suffix, tmp);
+        ok = WritePrivateProfileStringW(ad->mac, L"metric", v, tmp) && ok;
+        ok = WritePrivateProfileStringW(ad->mac, L"suffix", s->suffix, tmp) && ok;
+        if (!ok) {      /* stick full or pulled out: the old file stays */
+            _snwprintf_s(err, cch, _TRUNCATE, L"%s could not be written (error %lu). Is the stick write-protected or full?", tmp, GetLastError());
+            WritePrivateProfileStringW(NULL, NULL, NULL, tmp);
+            DeleteFileW(tmp);
+            return FALSE;
+        }
     }
     WritePrivateProfileStringW(NULL, NULL, NULL, tmp);     /* flush the profile cache */
     if (GetFileAttributesW(tmp) == INVALID_FILE_ATTRIBUTES) return TRUE;   /* nothing to keep, no file before */
@@ -664,13 +670,17 @@ static HWND ModalCreate(Modal *m, HWND owner, const wchar_t *cls, WNDPROC proc, 
 static int ModalRun(Modal *m, HWND owner, HWND first)
 {
     MSG msg;
+    BOOL quit = FALSE;
+    ZeroMemory(&msg, sizeof(msg));
     EnumChildWindows(m->hwnd, SetFontCb, (LPARAM)m->font);
     if (owner) EnableWindow(owner, FALSE);
     UiDarkWindow(m->hwnd);
     ShowWindow(m->hwnd, SW_SHOW);
     ForceForeground(m->hwnd);
     if (first) SetFocus(first);
-    while (!m->done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (!m->done) {
+        BOOL g = GetMessageW(&msg, NULL, 0, 0);
+        if (g <= 0) { quit = g == 0; m->result = 0; break; }
         if (IsDialogMessageW(m->hwnd, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -678,6 +688,7 @@ static int ModalRun(Modal *m, HWND owner, HWND first)
     if (owner) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
     if (IsWindow(m->hwnd)) DestroyWindow(m->hwnd);
     if (m->font) DeleteObject(m->font);
+    if (quit) PostQuitMessage((int)msg.wParam);     /* WM_QUIT belongs to the outer message loop */
     return m->result;
 }
 
@@ -836,18 +847,18 @@ static LRESULT CALLBACK AdvProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int dnsSel = (int)SendMessageW(GetDlgItem(h, IDA_DNSLIST), LB_GETCURSEL, 0, 0);
         DWORD a = 0, b = 0, mt = 0;
         switch (id) {
-        case IDA_IPADD: if (InputDialog(h, IN_IPADDR, &a, &b, NULL)) { d->s.ip[d->s.nIp] = a; d->s.mask[d->s.nIp++] = b; AdvFill(d); } break;
+        case IDA_IPADD: if (d->s.nIp < MAXIP && InputDialog(h, IN_IPADDR, &a, &b, NULL)) { d->s.ip[d->s.nIp] = a; d->s.mask[d->s.nIp++] = b; AdvFill(d); } break;
         case IDA_IPEDIT: if (ipSel < 0 && d->s.nIp) ipSel = 0;
             if (ipSel >= 0 && ipSel < d->s.nIp) { a = d->s.ip[ipSel]; b = d->s.mask[ipSel]; if (InputDialog(h, IN_IPADDR, &a, &b, NULL)) { d->s.ip[ipSel] = a; d->s.mask[ipSel] = b; AdvFill(d); } }
             break;
         case IDA_IPDEL: if (ipSel >= 0 && ipSel < d->s.nIp) { Remove(d->s.ip, d->s.mask, &d->s.nIp, ipSel); AdvFill(d); } break;
-        case IDA_GWADD: if (InputDialog(h, IN_IPGW, &a, NULL, &mt)) { d->s.gw[d->s.nGw] = a; d->s.gwMetric[d->s.nGw++] = mt; AdvFill(d); } break;
+        case IDA_GWADD: if (d->s.nGw < MAXIP && InputDialog(h, IN_IPGW, &a, NULL, &mt)) { d->s.gw[d->s.nGw] = a; d->s.gwMetric[d->s.nGw++] = mt; AdvFill(d); } break;
         case IDA_GWEDIT: if (gwSel < 0 && d->s.nGw) gwSel = 0;
             if (gwSel >= 0 && gwSel < d->s.nGw) { a = d->s.gw[gwSel]; mt = d->s.gwMetric[gwSel]; if (InputDialog(h, IN_IPGW, &a, NULL, &mt)) { d->s.gw[gwSel] = a; d->s.gwMetric[gwSel] = mt; AdvFill(d); } }
             break;
         case IDA_GWDEL: if (gwSel >= 0 && gwSel < d->s.nGw) { Remove(d->s.gw, d->s.gwMetric, &d->s.nGw, gwSel); AdvFill(d); } break;
         case IDA_AUTOMETRIC: EnableWindow(GetDlgItem(h, IDA_METRIC), IsDlgButtonChecked(h, IDA_AUTOMETRIC) != BST_CHECKED); break;
-        case IDA_DNSADD: if (InputDialog(h, IN_IPDNS, &a, NULL, NULL)) { d->s.dns[d->s.nDns++] = a; AdvFill(d); } break;
+        case IDA_DNSADD: if (d->s.nDns < MAXIP && InputDialog(h, IN_IPDNS, &a, NULL, NULL)) { d->s.dns[d->s.nDns++] = a; AdvFill(d); } break;
         case IDA_DNSEDIT: if (dnsSel >= 0 && dnsSel < d->s.nDns) { a = d->s.dns[dnsSel]; if (InputDialog(h, IN_IPDNS, &a, NULL, NULL)) { d->s.dns[dnsSel] = a; AdvFill(d); } } break;
         case IDA_DNSDEL: if (dnsSel >= 0 && dnsSel < d->s.nDns) { Remove(d->s.dns, NULL, &d->s.nDns, dnsSel); AdvFill(d); } break;
         case IDA_DNSUP: case IDA_DNSDOWN: {
@@ -1104,6 +1115,10 @@ BOOL IpCfgDialog(HWND owner, DWORD ifIndex)
     PropShow(d);
     Log(L"ipcfg: properties of '%s' (index %lu, %s)", d->ad.name, d->ad.ifIndex, d->ad.mac);
     ok = ModalRun(&d->m, owner, GetDlgItem(d->m.hwnd, d->s.dhcp ? IDP_IPAUTO : IDP_IPSTATIC)) != 0;
+    if (d->worker) {    /* the loop ended (WM_QUIT) while the settings were being applied: the thread still uses d */
+        WaitForSingleObject(d->worker, INFINITE);
+        CloseHandle(d->worker);
+    }
     free(d);
     return ok;
 }
@@ -1112,12 +1127,58 @@ BOOL IpCfgDialog(HWND owner, DWORD ifIndex)
 /* command line: net ip <adapter> show|dhcp|static ...                                                      */
 /* ======================================================================================================== */
 
+/* a metric on the command line: 1..9999 */
+static BOOL ParseMetric(const wchar_t *t, DWORD *out)
+{
+    wchar_t *end;
+    unsigned long v = wcstoul(t, &end, 10);
+    if (*t < L'0' || *t > L'9' || *end || v < 1 || v > 9999) return FALSE;
+    *out = v;
+    return TRUE;
+}
+
+/* "key=value" (argument i) into s; FALSE: not valid (nothing is applied then) */
+static BOOL ParseOption(const wchar_t *a, IpSet *s)
+{
+    wchar_t buf[300], *tok, *ctx = NULL;
+    const wchar_t *v = wcschr(a, L'=');
+    if (!v || wcslen(++v) >= _countof(buf)) return FALSE;
+    wcscpy_s(buf, _countof(buf), v);
+    if (!_wcsnicmp(a, L"gw=", 3)) {
+        s->nGw = 0;
+        for (tok = wcstok_s(buf, L",", &ctx); tok; tok = wcstok_s(NULL, L",", &ctx)) {
+            wchar_t *c = wcschr(tok, L':');
+            if (c) *c++ = 0;
+            if (s->nGw >= MAXIP || !IpParse(tok, &s->gw[s->nGw])) return FALSE;
+            s->gwMetric[s->nGw] = 0;
+            if (c && wcscmp(c, L"0") && !ParseMetric(c, &s->gwMetric[s->nGw])) return FALSE;
+            s->nGw++;
+        }
+        return TRUE;
+    }
+    if (!_wcsnicmp(a, L"dns=", 4)) {
+        s->dnsAuto = !_wcsicmp(v, L"auto");
+        s->nDns = 0;
+        for (tok = s->dnsAuto ? NULL : wcstok_s(buf, L", ;", &ctx); tok; tok = wcstok_s(NULL, L", ;", &ctx)) {
+            if (s->nDns >= MAXIP || !IpParse(tok, &s->dns[s->nDns])) return FALSE;
+            s->nDns++;
+        }
+        return TRUE;
+    }
+    if (!_wcsnicmp(a, L"metric=", 7)) {
+        s->autoMetric = !_wcsicmp(v, L"auto");
+        return s->autoMetric || ParseMetric(v, &s->metric);
+    }
+    if (!_wcsnicmp(a, L"suffix=", 7)) return wcscpy_s(s->suffix, _countof(s->suffix), wcslen(v) < _countof(s->suffix) ? v : L"") == 0 && wcslen(v) < _countof(s->suffix);
+    return FALSE;
+}
+
 int IpCfgCommand(int argc, wchar_t **argv)
 {
     IpAd ad;
     IpSet s;
     BOOL quiet = FALSE, save = FALSE, keep;
-    wchar_t err[400], desc[600];
+    wchar_t err[400], desc[DESC_CCH];
     const wchar_t *mode;
     int i, rc;
     HANDLE lock;
@@ -1144,29 +1205,19 @@ int IpCfgCommand(int argc, wchar_t **argv)
         wchar_t buf[300], *tok, *ctx = NULL;
         if (argc < 6) return 2;
         s.dhcp = FALSE; s.nIp = 0; s.nGw = 0; s.dnsAuto = FALSE;
-        wcsncpy_s(buf, _countof(buf), argv[5], _TRUNCATE);
-        for (tok = wcstok_s(buf, L",", &ctx); tok && s.nIp < MAXIP; tok = wcstok_s(NULL, L",", &ctx))
-            if (IpParseCidr(tok, &s.ip[s.nIp], &s.mask[s.nIp])) s.nIp++;
+        if (wcslen(argv[5]) >= _countof(buf)) return 8;
+        wcscpy_s(buf, _countof(buf), argv[5]);
+        for (tok = wcstok_s(buf, L",", &ctx); tok; tok = wcstok_s(NULL, L",", &ctx))
+            if (s.nIp < MAXIP && IpParseCidr(tok, &s.ip[s.nIp], &s.mask[s.nIp])) s.nIp++;
             else { Log(L"net ip: '%s' is not an address/prefix", tok); if (!quiet) Message(L"'%s' is not an address with a prefix (e.g. 192.168.1.10/24).", tok); return 8; }
     } else return 2;
-    for (i = 5; i < argc; i++) {
-        const wchar_t *a = argv[i];
-        if (!_wcsnicmp(a, L"gw=", 3)) {
-            wchar_t buf[300], *tok, *ctx = NULL;
-            wcsncpy_s(buf, _countof(buf), a + 3, _TRUNCATE);
-            s.nGw = 0;
-            for (tok = wcstok_s(buf, L",", &ctx); tok && s.nGw < MAXIP; tok = wcstok_s(NULL, L",", &ctx)) {
-                wchar_t *c = wcschr(tok, L':');
-                if (c) *c++ = 0;
-                if (IpParse(tok, &s.gw[s.nGw])) { s.gwMetric[s.nGw] = c ? wcstoul(c, NULL, 10) : 0; s.nGw++; }
-            }
-        } else if (!_wcsnicmp(a, L"dns=", 4)) {
-            s.dnsAuto = !_wcsicmp(a + 4, L"auto");
-            s.nDns = s.dnsAuto ? 0 : IpParseList(a + 4, s.dns, MAXIP);
-        } else if (!_wcsnicmp(a, L"metric=", 7)) {
-            s.autoMetric = !_wcsicmp(a + 7, L"auto");
-            if (!s.autoMetric) s.metric = wcstoul(a + 7, NULL, 10);
-        } else if (!_wcsnicmp(a, L"suffix=", 7)) wcsncpy_s(s.suffix, _countof(s.suffix), a + 7, _TRUNCATE);
+    for (i = s.dhcp ? 5 : 6; i < argc; i++) {
+        if (argv[i][0] == L'/') continue;       /* /save, /quiet */
+        if (!ParseOption(argv[i], &s)) {
+            Log(L"net ip: '%s' is not valid", argv[i]);
+            if (!quiet) Message(L"'%s' is not a valid setting.", argv[i]);
+            return 8;
+        }
     }
     if (!s.dhcp) s.dnsAuto = FALSE;
     if (!IpCheck(NULL, &ad, &s)) { if (!quiet) Message(L"The settings are not valid (see logs\\winpe-shellui.log)."); return 8; }

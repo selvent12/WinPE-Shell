@@ -83,6 +83,18 @@ static void Steps(const ScaleGet *g, int *rec, int *cur, int *max)
 
 /* effective DPI of a source's monitor (GetDpiForMonitor through the source's GDI name), as a step index; -1 unknown.
    Used when Windows reports no current scale (placeholder before the first change in the session). */
+typedef HRESULT (WINAPI *DpiForMonitorFn)(HMONITOR, int, UINT *, UINT *);
+static DpiForMonitorFn DpiForMonitor(void)      /* shcore.dll, loaded once; NULL = not available */
+{
+    static DpiForMonitorFn fn = NULL;
+    static BOOL tried = FALSE;
+    if (!tried) {
+        HMODULE sh = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        fn = sh ? (DpiForMonitorFn)(void *)GetProcAddress(sh, "GetDpiForMonitor") : NULL;
+        tried = TRUE;
+    }
+    return fn;
+}
 typedef struct { const wchar_t *gdi; HMONITOR found; } MonFind;
 static BOOL CALLBACK FindMon(HMONITOR m, HDC dc, LPRECT r, LPARAM lp)
 {
@@ -99,10 +111,7 @@ static int EffectiveStep(const ScaleSrc *s)
     MonFind f;
     UINT dx = 0, dy = 0;
     int k, best = 0, pct;
-    typedef HRESULT (WINAPI *Fn)(HMONITOR, int, UINT *, UINT *);
-    static Fn fn = NULL;
-    static BOOL tried = FALSE;
-    if (!tried) { HMODULE sh = LoadLibraryW(L"shcore.dll"); fn = sh ? (Fn)(void *)GetProcAddress(sh, "GetDpiForMonitor") : NULL; tried = TRUE; }
+    DpiForMonitorFn fn = DpiForMonitor();
     ZeroMemory(&sn, sizeof(sn));
     sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
     sn.header.size = sizeof(sn);
@@ -147,9 +156,7 @@ BOOL Scale_Query(int *curPct, int *maxPct)
     if (!*curPct) {     /* no change yet in this session: the effective DPI of the main display */
         POINT pt = { 0, 0 };
         HMONITOR m = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        HMODULE sh = LoadLibraryW(L"shcore.dll");
-        typedef HRESULT (WINAPI *Fn)(HMONITOR, int, UINT *, UINT *);
-        Fn f = sh ? (Fn)(void *)GetProcAddress(sh, "GetDpiForMonitor") : NULL;
+        DpiForMonitorFn f = DpiForMonitor();
         UINT dx = 0, dy = 0;
         if (f && SUCCEEDED(f(m, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx) *curPct = Scale_Nearest((int)(dx * 100 / 96));
         else { HDC dc = GetDC(NULL); *curPct = Scale_Nearest(GetDeviceCaps(dc, LOGPIXELSX) * 100 / 96); ReleaseDC(NULL, dc); }

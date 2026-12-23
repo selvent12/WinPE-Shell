@@ -1,3 +1,4 @@
+/* Modified for WinPE-Shell, 2026-11-22 and later, by selvent12: see the git history and the change list in README.md. */
 /*
  * Copyright 2003, 2004, 2005 Martin Fuchs
  *
@@ -46,10 +47,13 @@ int ScanNTFSStreams(Entry *entry, HANDLE hFile)
         } hdr;
 
         if (!BackupRead(hFile, (LPBYTE)&hdr, (DWORD)((LPBYTE)&hdr.cStreamName - (LPBYTE)&hdr), &read, FALSE, FALSE, &ctx) ||
-            (long)read != (LPBYTE)&hdr.cStreamName - (LPBYTE)&hdr)
+            read != (DWORD)((LPBYTE)&hdr.cStreamName - (LPBYTE)&hdr))
             break;
 
         if (hdr.dwStreamId == BACKUP_ALTERNATE_DATA) {
+            // the length comes from the disk (possibly damaged): it must fit into the buffer
+            if (hdr.dwStreamNameSize > sizeof(hdr.name_padding))
+                break;
             if (hdr.dwStreamNameSize &&
                 BackupRead(hFile, (LPBYTE)hdr.cStreamName, hdr.dwStreamNameSize, &read, FALSE, FALSE, &ctx) &&
                 read == hdr.dwStreamNameSize) {

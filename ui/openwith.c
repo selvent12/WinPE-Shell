@@ -23,7 +23,8 @@
 #define MAXAPPS  200
 enum { IDO_TEXT = 1201, IDO_LIST, IDO_ALWAYS, IDO_BROWSE, IDO_OK, IDO_CANCEL };
 
-typedef struct { wchar_t exe[MAX_PATH]; wchar_t name[128]; wchar_t cmd[MAX_PATH * 2]; BOOL suggested; } OwApp;
+/* plain: cmd was made here from the path of the program ("exe" "%1"), nothing in it is a variable */
+typedef struct { wchar_t exe[MAX_PATH]; wchar_t name[128]; wchar_t cmd[MAX_PATH * 2]; BOOL suggested, plain; } OwApp;
 
 static struct {
     HWND hwnd, list;
@@ -37,15 +38,33 @@ static struct {
 
 static int OS(double v) { return (int)(v * O.s + 0.5); }
 
+/* ExpandEnvironmentStrings that fails (and leaves an empty text) when the result does not fit */
+static BOOL Expand(const wchar_t *src, wchar_t *dst, DWORD cch)
+{
+    DWORD n;
+    dst[0] = 0;
+    n = ExpandEnvironmentStringsW(src, dst, cch);
+    if (n && n <= cch) return TRUE;
+    dst[0] = 0;
+    return FALSE;
+}
+
+static BOOL IsFile(const wchar_t *p)
+{
+    DWORD a = GetFileAttributesW(p);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 /* the exe of a command line ("C:\x\a.exe" "%1" / C:\x\a.exe %1 / %SystemRoot%\...) */
 static BOOL CmdExe(const wchar_t *cmd, wchar_t *exe, size_t cch)
 {
     wchar_t buf[MAX_PATH * 2], *p = buf, *e;
-    if (!ExpandEnvironmentStringsW(cmd, buf, _countof(buf))) return FALSE;
+    if (!Expand(cmd, buf, _countof(buf))) return FALSE;
     while (*p == L' ') p++;
     if (*p == L'"') { p++; e = wcschr(p, L'"'); if (e) *e = 0; }
     else {
-        e = StrStrIW(p, L".exe");
+        /* ".exe" at the end of a word (not in "C:\x.exe.d\y.exe") */
+        for (e = StrStrIW(p, L".exe"); e && e[4] && !iswspace(e[4]); e = StrStrIW(e + 4, L".exe")) { }
         if (e) e[4] = 0;
         else if ((e = wcschr(p, L' ')) != NULL) *e = 0;
     }
@@ -55,7 +74,7 @@ static BOOL CmdExe(const wchar_t *cmd, wchar_t *exe, size_t cch)
         if (!SearchPathW(NULL, p, NULL, MAX_PATH, full, NULL)) return FALSE;
         wcsncpy_s(exe, cch, full, _TRUNCATE);
     } else wcsncpy_s(exe, cch, p, _TRUNCATE);
-    return _wcsicmp(PathFindExtensionW(exe), L".exe") == 0 && GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES;
+    return _wcsicmp(PathFindExtensionW(exe), L".exe") == 0 && IsFile(exe);
 }
 
 static void AppName(const wchar_t *exe, wchar_t *name, size_t cch)
@@ -87,7 +106,7 @@ static void Add(const wchar_t *exe, const wchar_t *name, const wchar_t *cmd, BOO
     wcsncpy_s(a->exe, _countof(a->exe), exe, _TRUNCATE);
     if (name && name[0]) wcsncpy_s(a->name, _countof(a->name), name, _TRUNCATE); else AppName(exe, a->name, _countof(a->name));
     if (cmd && cmd[0]) wcsncpy_s(a->cmd, _countof(a->cmd), cmd, _TRUNCATE);
-    else _snwprintf_s(a->cmd, _countof(a->cmd), _TRUNCATE, L"\"%s\" \"%%1\"", exe);
+    else { _snwprintf_s(a->cmd, _countof(a->cmd), _TRUNCATE, L"\"%s\" \"%%1\"", exe); a->plain = TRUE; }
     a->suggested = suggested;
 }
 
@@ -98,9 +117,14 @@ static void AddClass(const wchar_t *cls, BOOL suggested)
     DWORD cb = sizeof(verb);
     _snwprintf_s(key, _countof(key), _TRUNCATE, L"%s\\shell", cls);
     if (RegGetValueW(HKEY_CLASSES_ROOT, key, NULL, RRF_RT_REG_SZ, NULL, verb, &cb) != ERROR_SUCCESS || !verb[0]) wcscpy_s(verb, _countof(verb), L"open");
+    verb[wcscspn(verb, L", ")] = 0;         /* the default can be a list of verbs: the first one */
     _snwprintf_s(key, _countof(key), _TRUNCATE, L"%s\\shell\\%s\\command", cls, verb);
     cb = sizeof(cmd);
-    if (RegGetValueW(HKEY_CLASSES_ROOT, key, NULL, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, NULL, cmd, &cb) != ERROR_SUCCESS) return;
+    if (RegGetValueW(HKEY_CLASSES_ROOT, key, NULL, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, NULL, cmd, &cb) != ERROR_SUCCESS) {
+        _snwprintf_s(key, _countof(key), _TRUNCATE, L"%s\\shell\\open\\command", cls);
+        cb = sizeof(cmd);
+        if (RegGetValueW(HKEY_CLASSES_ROOT, key, NULL, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, NULL, cmd, &cb) != ERROR_SUCCESS) return;
+    }
     if (CmdExe(cmd, exe, _countof(exe))) Add(exe, NULL, cmd, suggested);
 }
 
@@ -155,10 +179,10 @@ static void ScanLinks(const wchar_t *dir, IShellLinkW *sl, IPersistFile *pf, int
                 wchar_t x[MAX_PATH];
                 sl->lpVtbl->GetArguments(sl, args, _countof(args));
                 if (args[0]) continue;     /* "cmd /k ...", "WinPE-ShellUI snip": not file viewers */
-                ExpandEnvironmentStringsW(t, x, MAX_PATH);
+                if (!Expand(t, x, MAX_PATH)) continue;
                 wcsncpy_s(name, _countof(name), fd.cFileName, _TRUNCATE);
                 PathRemoveExtensionW(name);
-                if (GetFileAttributesW(x) != INVALID_FILE_ATTRIBUTES) Add(x, name, NULL, FALSE);
+                if (IsFile(x)) Add(x, name, NULL, FALSE);
             }
         }
     } while (FindNextFileW(h, &fd));
@@ -207,33 +231,73 @@ static void Fill(void)
     if (O.n) { ListView_SetItemState(O.list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED); }
 }
 
+/* programs and shortcuts: "always" would replace how Windows starts them */
+static BOOL IsProgramExt(const wchar_t *ext)
+{
+    static const wchar_t *no[] = { L".exe", L".com", L".bat", L".cmd", L".lnk", L".scr", L".pif", L"." };
+    int i;
+    for (i = 0; i < _countof(no); i++) if (!_wcsicmp(ext, no[i])) return TRUE;
+    return FALSE;
+}
+
+/* the command line of a program for the file: %1 / %L / %V = the file; %* %2..%9 %I %D ... have no value here; a command
+   without the file gets it at the end. An unquoted %1 gets quotes (a path with spaces is one argument) - except for
+   rundll32, whose functions take the rest of the line as it is (shimgvw.dll,ImageView_Fullscreen %1). FALSE: too long */
+static BOOL BuildCmd(const wchar_t *tpl, const wchar_t *file, BOOL raw, wchar_t *cmd, size_t cch)
+{
+    const wchar_t *p, *q;
+    size_t o = 0;
+    BOOL put = FALSE, in = FALSE;
+    size_t fl = wcslen(file);
+    BOOL bs = fl && file[fl - 1] == L'\\';      /* a trailing backslash would escape the closing quote */
+#define PUTC(c) do { if (o + 1 >= cch) return FALSE; cmd[o++] = (c); } while (0)
+#pragma warning(push)
+#pragma warning(disable: 4127)
+    for (p = tpl; *p; p++) {
+        if (*p == L'%' && p[1] && wcschr(L"1LlVv", p[1])) {
+            BOOL own = !in && !raw;
+            if (own) PUTC(L'"');
+            for (q = file; *q; q++) PUTC(*q);
+            if (bs && (own || (in && p[2] == L'"'))) PUTC(L'\\');
+            if (own) PUTC(L'"');
+            p++; put = TRUE;
+        } else if (*p == L'%' && p[1] == L'%') { PUTC(L'%'); p++; }
+        else if (*p == L'%' && p[1] && wcschr(L"*23456789IiDdHhWwSs~", p[1])) p++;
+        else { if (*p == L'"') in = !in; PUTC(*p); }
+    }
+    if (!put) {
+        PUTC(L' '); PUTC(L'"');
+        for (q = file; *q; q++) PUTC(*q);
+        if (bs) PUTC(L'\\');
+        PUTC(L'"');
+    }
+#pragma warning(pop)
+#undef PUTC
+    cmd[o] = 0;
+    return TRUE;
+}
+
 /* runs the program with the file; "always": the default for the extension (HKCU\Software\Classes) */
 static BOOL OpenWithApp(const OwApp *a, BOOL always)
 {
     wchar_t cmd[MAX_PATH * 3], dir[MAX_PATH];
-    const wchar_t *p, *q;
-    size_t o = 0;
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    BOOL put = FALSE;
     wchar_t tpl[MAX_PATH * 3];
-    /* the variables of the command first (a file name with %...% in it stays as it is), then
-       %1 / %L / %V = the file; %* %2..%9 %I %D ... have no value here; a command without the file gets it at the end */
-    if (!ExpandEnvironmentStringsW(a->cmd, tpl, _countof(tpl))) wcsncpy_s(tpl, _countof(tpl), a->cmd, _TRUNCATE);
-    for (p = tpl; *p && o < _countof(cmd) - MAX_PATH - 4; p++) {
-        if (*p == L'%' && (p[1] == L'1' || p[1] == L'L' || p[1] == L'l' || p[1] == L'V' || p[1] == L'v')) {
-            for (q = O.file; *q && o < _countof(cmd) - 2; q++) cmd[o++] = *q;
-            p++; put = TRUE;
-        } else if (*p == L'%' && p[1] == L'%') { cmd[o++] = L'%'; p++; }
-        else if (*p == L'%' && p[1] && wcschr(L"*23456789IiDdHhWwSs~", p[1])) p++;
-        else cmd[o++] = *p;
+    BOOL fits;
+    /* the variables of the command first: a file name with %...% in it stays as it is */
+    if (a->plain) fits = _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\" \"%s\"", a->exe, O.file) > 0;
+    else fits = Expand(a->cmd, tpl, _countof(tpl)) && BuildCmd(tpl, O.file, !_wcsicmp(PathFindFileNameW(a->exe), L"rundll32.exe"), cmd, _countof(cmd));
+    if (!fits) {
+        Log(L"openwith: command of %s too long", a->exe);
+        MessageBoxW(O.hwnd, L"The command of this program is too long.", L"Open with", MB_OK | MB_ICONERROR);
+        return FALSE;
     }
-    cmd[o] = 0;
-    if (!put) { wcscat_s(cmd, _countof(cmd), L" \""); wcscat_s(cmd, _countof(cmd), O.file); wcscat_s(cmd, _countof(cmd), L"\""); }
-    wcsncpy_s(dir, _countof(dir), O.file, _TRUNCATE);
+    /* the folder of the program, not the one of the file: a DLL next to a document must not be loaded */
+    wcsncpy_s(dir, _countof(dir), a->exe, _TRUNCATE);
     PathRemoveFileSpecW(dir);
     ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, dir[0] ? dir : NULL, &si, &pi)) {
+    if (!CreateProcessW(a->exe, cmd, NULL, NULL, FALSE, 0, NULL, dir[0] ? dir : NULL, &si, &pi)) {
         wchar_t m[400];
         _snwprintf_s(m, _countof(m), _TRUNCATE, L"%s could not be started (error %lu).", a->name, GetLastError());
         MessageBoxW(O.hwnd, m, L"Open with", MB_OK | MB_ICONERROR);
@@ -241,10 +305,11 @@ static BOOL OpenWithApp(const OwApp *a, BOOL always)
     }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     Log(L"openwith: %s -> %s", O.file, cmd);
-    if (always && O.ext[0]) {
+    if (always && O.ext[0] && !IsProgramExt(O.ext)) {
         wchar_t prog[200], key[300], c2[MAX_PATH * 2];
         HKEY k;
-        _snwprintf_s(prog, _countof(prog), _TRUNCATE, L"WinPE-Shell.OpenWith.%s", PathFindFileNameW(a->exe));
+        /* one class for each extension: rundll32 / mmc open different types with different arguments */
+        _snwprintf_s(prog, _countof(prog), _TRUNCATE, L"WinPE-Shell.OpenWith%s.%s", O.ext, PathFindFileNameW(a->exe));
         _snwprintf_s(key, _countof(key), _TRUNCATE, L"Software\\Classes\\%s\\shell\\open\\command", prog);
         /* the registered command keeps its arguments (rundll32 ...dll,Entry %1, mmc ...); a program without one gets "%1" */
         if (a->cmd[0] && (StrStrIW(a->cmd, L"%1") || StrStrIW(a->cmd, L"%L") || StrStrIW(a->cmd, L"%V")))
@@ -252,7 +317,7 @@ static BOOL OpenWithApp(const OwApp *a, BOOL always)
         else
             _snwprintf_s(c2, _countof(c2), _TRUNCATE, L"\"%s\" \"%%1\"", a->exe);
         if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
-            RegSetValueExW(k, NULL, 0, REG_EXPAND_SZ, (const BYTE *)c2, (DWORD)((wcslen(c2) + 1) * sizeof(wchar_t)));
+            RegSetValueExW(k, NULL, 0, a->plain ? REG_SZ : REG_EXPAND_SZ, (const BYTE *)c2, (DWORD)((wcslen(c2) + 1) * sizeof(wchar_t)));
             RegCloseKey(k);
         }
         _snwprintf_s(key, _countof(key), _TRUNCATE, L"Software\\Classes\\%s", O.ext);
@@ -351,7 +416,7 @@ static struct {
     IShellItemArray *sel;
     wchar_t file[MAX_PATH];
     DWORD thread;
-    BOOL done;
+    BOOL done, tooLong;
 } X;
 
 static HRESULT XQuery(REFIID riid, void **ppv)
@@ -382,7 +447,8 @@ static HRESULT STDMETHODCALLTYPE EcExecute(IExecuteCommand *t)
     (void)t;
     if (X.sel && SUCCEEDED(X.sel->lpVtbl->GetItemAt(X.sel, 0, &it)) && it) {
         if (SUCCEEDED(it->lpVtbl->GetDisplayName(it, SIGDN_FILESYSPATH, &path)) && path) {
-            wcsncpy_s(X.file, _countof(X.file), path, _TRUNCATE);
+            if (wcslen(path) < _countof(X.file)) wcscpy_s(X.file, _countof(X.file), path);
+            else { X.tooLong = TRUE; Log(L"openwith: path too long: %s", path); }     /* never another file */
             CoTaskMemFree(path);
         }
         it->lpVtbl->Release(it);
@@ -452,6 +518,7 @@ static int OpenWithComServer(void)
     if (X.sel) { X.sel->lpVtbl->Release(X.sel); X.sel = NULL; }
     CoUninitialize();
     Log(L"openwith: COM call of the shell for '%s'", X.file[0] ? X.file : L"-");
+    if (X.tooLong) { Message(L"The path of the file is too long to open it with another program."); return 1; }
     if (X.file[0]) {
         wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2 + 32];
         STARTUPINFOW si;
@@ -489,7 +556,7 @@ int OpenWithWindow(int argc, wchar_t **argv)
         if (a == 2 && !_wcsicmp(n, L"OpenWith.exe")) { viaIfeo = TRUE; continue; }
         if (viaIfeo && (!_wcsicmp(argv[a], L"-Embedding") || !_wcsicmp(argv[a], L"/Embedding")))
             return OpenWithComServer();                             /* started by COM: the file comes from the shell */
-        if (argv[a][0] == L'-' || argv[a][0] == L'/') continue;     /* -override ... */
+        if (viaIfeo && (argv[a][0] == L'-' || argv[a][0] == L'/')) continue;     /* -override ... */
         if (argv[a][0]) { arg = argv[a]; break; }
     }
     if (!arg) {
@@ -526,10 +593,10 @@ int OpenWithWindow(int argc, wchar_t **argv)
     O.bold = UiFont(O.s, 16, FW_SEMIBOLD);
     _snwprintf_s(title, _countof(title), _TRUNCATE, L"How do you want to open %s?", PathFindFileNameW(O.file));
     Ctl(L"STATIC", title, SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 0, IDO_TEXT, 16, 14, 408, 26);
-    O.list = Ctl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_VSCROLL, WS_EX_CLIENTEDGE, IDO_LIST, 16, 48, 408, 300);
+    O.list = Ctl(WC_LISTVIEWW, L"", LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | WS_TABSTOP | WS_VSCROLL, WS_EX_CLIENTEDGE, IDO_LIST, 16, 48, 408, 300);
     _snwprintf_s(title, _countof(title), _TRUNCATE, L"Always use this app to open %s files", O.ext[0] ? O.ext : L"these");
     Ctl(L"BUTTON", title, BS_AUTOCHECKBOX | WS_TABSTOP, 0, IDO_ALWAYS, 16, 356, 408, 22);
-    if (!O.ext[0]) EnableWindow(GetDlgItem(O.hwnd, IDO_ALWAYS), FALSE);
+    if (!O.ext[0] || IsProgramExt(O.ext)) EnableWindow(GetDlgItem(O.hwnd, IDO_ALWAYS), FALSE);
     Ctl(L"BUTTON", L"Browse...", WS_TABSTOP, 0, IDO_BROWSE, 16, 390, 100, 28);
     Ctl(L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, IDO_OK, 228, 390, 94, 28);
     Ctl(L"BUTTON", L"Cancel", WS_TABSTOP, 0, IDO_CANCEL, 330, 390, 94, 28);

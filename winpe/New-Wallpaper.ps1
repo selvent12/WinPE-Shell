@@ -1,3 +1,4 @@
+# Part of WinPE-Shell. Own code, GNU LGPL 2.1 or later.
 <#
 .SYNOPSIS  Generates a desktop background for WinPE-Shell (own drawing, no third-party image).
            -Style hills (default): a bright landscape - blue sky gradient with soft clouds over rolling green hills.
@@ -12,8 +13,9 @@ Add-Type -AssemblyName System.Drawing
 function C([int]$a, [int]$r, [int]$g, [int]$b) { [System.Drawing.Color]::FromArgb($a, $r, $g, $b) }
 function P([double]$x, [double]$y) { New-Object System.Drawing.PointF ([float]($x * $Width)), ([float]($y * $Height)) }
 $bmp = New-Object System.Drawing.Bitmap $Width, $Height
-$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g = $null
 try {
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = 'AntiAlias'; $g.InterpolationMode = 'HighQualityBicubic'
     $rect = New-Object System.Drawing.Rectangle 0, 0, $Width, $Height
     if ($Style -eq 'dark') {
@@ -65,8 +67,10 @@ try {
         $gb.CenterColor = C 70 236 255 170; $gb.SurroundColors = @(C 0 236 255 170)
         $g.SetClip($front); $g.FillPath($gb, $glow); $g.ResetClip(); $gb.Dispose(); $glow.Dispose(); $front.Dispose()
     }
-} finally { $g.Dispose() }
-New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
-$fmt = switch ([IO.Path]::GetExtension($Out).ToLower()) { '.bmp' { 'Bmp' } { $_ -in '.jpg', '.jpeg' } { 'Jpeg' } default { 'Png' } }
-$bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::$fmt); $bmp.Dispose()   # the shell (OleLoadPicture): BMP/JPG only
+    $g.Dispose(); $g = $null
+    $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
+    New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($Out)) | Out-Null
+    $fmt = switch ([IO.Path]::GetExtension($Out).ToLower()) { '.bmp' { 'Bmp' } { $_ -in '.jpg', '.jpeg' } { 'Jpeg' } default { 'Png' } }
+    $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::$fmt)     # the shell (OleLoadPicture): BMP/JPG only
+} finally { if ($g) { $g.Dispose() }; $bmp.Dispose() }
 "wallpaper ($Style): $Out"

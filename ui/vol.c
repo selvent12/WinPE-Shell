@@ -145,7 +145,7 @@ static HICON MakeVolIcon(int level, BOOL muted, int sz)
             }
         }
     }
-    mask = CreateBitmap(sz, sz, 1, 1, NULL);
+    mask = UiIconMask(sz, sz);
     ZeroMemory(&ii, sizeof(ii));
     ii.fIcon = TRUE; ii.hbmColor = color; ii.hbmMask = mask;
     ic = CreateIconIndirect(&ii);
@@ -284,8 +284,10 @@ static void TrayUpdate(BOOL force)
     NOTIFYICONDATAW nd;
     int oldLevel = V.level;
     BOOL oldMuted = V.muted;
+    wchar_t oldDev[_countof(V.devId)];
+    wcscpy_s(oldDev, _countof(oldDev), V.devId);
     ReadState();
-    if (!force && V.added && oldLevel == V.level && oldMuted == V.muted) return;
+    if (!force && V.added && oldLevel == V.level && oldMuted == V.muted && !wcscmp(oldDev, V.devId) && V.iconSize == IconSize()) return;
     {   /* the icon only changes with the number of waves / mute / no device */
         int shown = V.level < 0 ? -1 : (V.level == 0 ? 0 : (V.level <= 50 ? 1 : 2));
         int sz = IconSize();   /* current DPI: a live scale change gives a new size (GetSystemMetrics = start DPI) */
@@ -318,8 +320,15 @@ static void Spawn(const wchar_t *cmdline)
     else Log(L"tray-vol: start FAILED err=%lu: %s", GetLastError(), cmdline);
 }
 
-static void OpenMixer(void) { Spawn(L"X:\\Windows\\System32\\SndVol.exe"); }
-static void OpenSoundSettings(void) { Spawn(L"X:\\Windows\\System32\\rundll32.exe shell32.dll,Control_RunDLL mmsys.cpl,,0"); }
+static void SpawnSystem(const wchar_t *exe, const wchar_t *args)
+{
+    wchar_t sys[MAX_PATH], line[MAX_PATH * 2];
+    if (!GetSystemDirectoryW(sys, MAX_PATH)) return;
+    _snwprintf_s(line, _countof(line), _TRUNCATE, L"\"%s\\%s\"%s", sys, exe, args);
+    Spawn(line);
+}
+static void OpenMixer(void) { SpawnSystem(L"SndVol.exe", L""); }
+static void OpenSoundSettings(void) { SpawnSystem(L"rundll32.exe", L" shell32.dll,Control_RunDLL mmsys.cpl,,0"); }
 
 /* ---------------------------------------------------------------- volume window */
 
@@ -377,6 +386,7 @@ static LRESULT CALLBACK FlyProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
     case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) V.dragging = FALSE;
         if (LOWORD(wp) == WA_INACTIVE && IsWindowVisible(h)) { ShowWindow(h, SW_HIDE); V.flyClosedAt = GetTickCount(); }
         return 0;
     case WM_HSCROLL:
@@ -456,6 +466,10 @@ static LRESULT CALLBACK TrayVolProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         TrayUpdate(FALSE);
         return 0;
+    case WM_DPICHANGED:
+    case WM_DISPLAYCHANGE:
+        TrayUpdate(TRUE);
+        return 0;
     case WM_TVCB:
         if (LOWORD(lp) == WM_LBUTTONUP) ShowFlyout();
         else if (LOWORD(lp) == WM_RBUTTONUP) TrayMenu();
@@ -469,6 +483,12 @@ static LRESULT CALLBACK TrayVolProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
         return 0;   /* no exit, like the network icon */
     case WM_DESTROY:
+        {
+            NOTIFYICONDATAW nd;
+            ZeroMemory(&nd, sizeof(nd));
+            nd.cbSize = sizeof(nd); nd.hWnd = h; nd.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &nd);
+        }
         PostQuitMessage(0);
         return 0;
     }

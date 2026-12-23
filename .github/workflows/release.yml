@@ -11,7 +11,7 @@ jobs:
   release:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262    # v4
         with:
           persist-credentials: false
       - name: Build
@@ -19,13 +19,16 @@ jobs:
         run: .\build.ps1
       - name: Package
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}     # as a variable: text pasted into the script could be run as code
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           $pkg = "WinPE-Shell-$tag-x64"
           New-Item -ItemType Directory -Force "pkg\$pkg\winpe" | Out-Null
           Copy-Item out\shell\WinPE-Shell.exe, out\ui\WinPE-ShellUI.exe "pkg\$pkg\"
           Copy-Item out\winpe\WinPE-ShellStart.exe, out\winpe\DisplayLayout.dll, out\winpe\*.ps1 "pkg\$pkg\winpe\"
           Copy-Item README.md, LICENSE "pkg\$pkg\"
+          Copy-Item src\vendor\LICENSE "pkg\$pkg\LICENSE-SuperEasyJSON.txt"     # MIT, compiled into WinPE-Shell.exe
           Copy-Item out\build-sha256.csv "pkg\$pkg\"
           Compress-Archive -Path "pkg\$pkg" -DestinationPath "$pkg.zip"
           (Get-FileHash "$pkg.zip").Hash + "  $pkg.zip" | Set-Content "$pkg.zip.sha256" -Encoding ascii
@@ -33,7 +36,8 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           gh release create $tag "WinPE-Shell-$tag-x64.zip" "WinPE-Shell-$tag-x64.zip.sha256" out\build-sha256.csv `
             --title "WinPE-Shell $tag" --notes "Built by GitHub Actions from $tag (see README.md, section 3: MSVC builds are not bit-for-bit reproducible)."

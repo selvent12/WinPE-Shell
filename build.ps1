@@ -1,3 +1,4 @@
+# Part of WinPE-Shell. Own code, GNU LGPL 2.1 or later.
 <#
 .SYNOPSIS  Builds WinPE-Shell from source: the shell (src\, MSBuild, v143, x64 Release), the UI utility (ui\, cl) and the
            optional test tools (tools\test\). Microsoft Build Tools only; no NuGet, vcpkg or network access.
@@ -51,13 +52,14 @@ if ($LASTEXITCODE) { throw "MSBuild failed ($LASTEXITCODE), see $log" }
 
 # ---- 2) UI utility + test tools (cl) ----
 & cmd.exe /d /c "`"$vcvars`" >nul 2>nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] } }
+if ($LASTEXITCODE -or -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw "vcvars64.bat failed ($LASTEXITCODE): $vcvars" }
 $uiSrc = 'shellui.c', 'display.c', 'dispcfg.c', 'brightness.c', 'net.c', 'scale.c', 'vol.c', 'calendar.c', 'snip.c', 'dim.c', 'bde.c', 'bat.c', 'ipcfg.c', 'audio.c', 'uikit.c', 'qs.c', 'clip.c', 'tpad.c', 'datetime.c', 'personal.c', 'openwith.c' | ForEach-Object { Join-Path $PSScriptRoot "ui\$_" }
 $uiLibs = 'kernel32.lib', 'user32.lib', 'gdi32.lib', 'shell32.lib', 'advapi32.lib', 'comctl32.lib', 'ole32.lib', 'oleaut32.lib', 'wbemuuid.lib', 'iphlpapi.lib', 'setupapi.lib', 'cfgmgr32.lib', 'newdev.lib', 'dnsapi.lib', 'msimg32.lib', 'gdiplus.lib', 'comdlg32.lib', 'propsys.lib', 'uuid.lib', 'powrprof.lib', 'ws2_32.lib', 'version.lib', 'shlwapi.lib'
 Push-Location "$Out\ui"
 try {
     Get-ChildItem -Filter *.obj | Remove-Item -Force
     # /WX: warnings are errors (including the x64 truncation family C4311/C4312/C4302/C4244/C4267/C4090 from /W4)
-    & cl.exe /nologo /W4 /WX /O2 /MT /GS /guard:cf /DUNICODE /D_UNICODE $uiSrc /Fe:WinPE-ShellUI.exe /link /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT /guard:cf $uiLibs 2>&1 | Out-File ui-build.log -Encoding UTF8
+    & cl.exe /nologo /W4 /WX /O2 /MT /GS /guard:cf /DUNICODE /D_UNICODE $uiSrc /Fe:WinPE-ShellUI.exe /link /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT /guard:cf /DELAYLOAD:gdiplus.dll $uiLibs delayimp.lib 2>&1 | Out-File ui-build.log -Encoding UTF8
     if ($LASTEXITCODE) { Get-Content ui-build.log | Select-Object -Last 20; throw "cl failed for WinPE-ShellUI ($LASTEXITCODE)" }
     Get-ChildItem -Filter *.obj | Remove-Item -Force
 } finally { Pop-Location }

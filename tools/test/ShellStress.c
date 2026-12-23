@@ -1,5 +1,5 @@
 /*
- * ShellStress.exe - shell stability stress test for WinPE. Own code, no dependencies, MSVC /MT.
+ * ShellStress.exe - shell stability stress test for WinPE. Own code, GNU LGPL 2.1 or later, no dependencies, MSVC /MT.
  * Runs INSIDE the test PE only. For N minutes: opens/closes windows of notepad, regedit, cmd, Explorer++,
  * switches/minimises/restores them, opens the Start menu (Ctrl+Esc), and checks that the shell (owner of
  * Shell_TrayWnd) keeps the same PID. Log: argv[2] (UTF-8). Exit code 0 = shell PID unchanged, 1 = changed/missing.
@@ -98,9 +98,11 @@ int wmain(int argc, wchar_t **argv)
         L"X:\\Program Files\\Explorer++\\Explorer++.exe"
     };
     OPENW open[MAXW];
-    DWORD shell0, t0, opened = 0, failed = 0, switches = 0, starts = 0, cycle = 0, shellLost = 0;
+    DWORD shell0, now, t0, opened = 0, failed = 0, switches = 0, starts = 0, cycle = 0, shellLost = 0;
     int i;
 
+    if (minutes < 1) minutes = 1;
+    if (minutes > 1440) minutes = 1440;
     if (argc > 2) g_log = CreateFileW(argv[2], FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
     ZeroMemory(open, sizeof(open));
     shell0 = ShellPid();
@@ -134,14 +136,16 @@ int wmain(int argc, wchar_t **argv)
         /* Start menu every 5 cycles: Ctrl+Esc, then Esc */
         if (cycle % 5 == 4) { Key(VK_CONTROL, FALSE); Key(VK_ESCAPE, FALSE); Key(VK_ESCAPE, TRUE); Key(VK_CONTROL, TRUE); Sleep(600); Key(VK_ESCAPE, FALSE); Key(VK_ESCAPE, TRUE); starts++; }
 
-        if (ShellPid() != shell0) { shellLost++; Log(L"  !! shell pid changed: %lu -> %lu", shell0, ShellPid()); shell0 = ShellPid(); }
-        if (cycle % 50 == 0) Log(L"cycle %lu: opened %lu failed %lu switches %lu start %lu shell %lu", cycle, opened, failed, switches, starts, ShellPid());
+        now = ShellPid();
+        if (now != shell0) { shellLost++; Log(L"  !! shell pid changed: %lu -> %lu", shell0, now); shell0 = now; }
+        if (cycle % 50 == 0) Log(L"cycle %lu: opened %lu failed %lu switches %lu start %lu shell %lu", cycle, opened, failed, switches, starts, now);
         cycle++;
         Sleep(300);
     }
     for (i = 0; i < MAXW; i++) CloseOne(&open[i]);
+    now = ShellPid();
     Log(L"ShellStress end: cycles %lu, windows opened %lu, failed %lu, switches %lu, start menu %lu, shell pid changes %lu, final shell pid %lu",
-        cycle, opened, failed, switches, starts, shellLost, ShellPid());
+        cycle, opened, failed, switches, starts, shellLost, now);
     if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
-    return shellLost == 0 && ShellPid() != 0 ? 0 : 1;
+    return shellLost == 0 && now != 0 ? 0 : 1;
 }
