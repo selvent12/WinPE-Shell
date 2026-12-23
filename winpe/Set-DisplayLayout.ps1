@@ -1,3 +1,4 @@
+# Part of WinPE-Shell. Own code, GNU LGPL 2.1 or later.
 <#
 .SYNOPSIS
   Runs INSIDE the WinPE image at startup (a WinPE-ShellStart run step). Extend mode + native resolution/refresh per
@@ -5,8 +6,9 @@
   Retries until the GPU driver has enumerated the outputs. Log: <base>\logs\display.log
   Then the default scale, applied LIVE (WinPE-ShellUI.exe scale <percent>; the shell restarts if it already runs):
   "scale" (percent, e.g. 150) or "dpiMode" (uniform100..uniform200) from the first file found:
-    <drive>:\<StickConfig> on the boot stick = a fixed/removable drive that has the file <drive>:\<StickMarker>
-    (editable without a new image; the internal disk of the PC being examined is ignored),
+    <drive>:\<StickConfig> on the boot stick = a removable or external (USB, SD, FireWire) drive, or the drive WinPE was
+    started from, that has the file <drive>:\<StickMarker> (editable without a new image; the internal disks of the PC
+    being examined are ignored; WPS_STICK_ALLOW_FIXED=1 in the environment accepts them, for test VMs),
     else <base>\config\display.json (from the image). Only the scale is taken from the file on the drive.
   -StickMarker '' disables the boot-stick lookup.
 #>
@@ -20,15 +22,20 @@ param(
     [int]$TimeoutSec = 60
 )
 $ErrorActionPreference = 'Continue'
-New-Item -ItemType Directory -Force (Split-Path $Log) | Out-Null
+$logDir = Split-Path $Log
+if ($logDir) { New-Item -ItemType Directory -Force $logDir | Out-Null }
 function Write-Log($m) { $l = "{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $m; Add-Content -Path $Log -Value $l; Write-Host $l }
 
 # default scale (percent) from a display.json: "scale" or "dpiMode"; 0 = none
 function Get-ScaleFrom([string]$file) {
     try {
+        if ((Get-Item -LiteralPath $file -Force -ErrorAction Stop).Length -gt 64KB) { throw 'file larger than 64 KB' }
         $j = Get-Content -LiteralPath $file -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ($j.PSObject.Properties['scale'] -and [int]$j.scale -ge 100) { return [int]$j.scale }
-        if ($j.PSObject.Properties['dpiMode'] -and "$($j.dpiMode)" -match '^uniform(\d+)$') { return [int]$Matches[1] }
+        $v = 0
+        if ($j.PSObject.Properties['scale'] -and "$($j.scale)" -match '^\d{3}$') { $v = [int]"$($j.scale)" }
+        elseif ($j.PSObject.Properties['dpiMode'] -and "$($j.dpiMode)" -match '^uniform(\d{3})$') { $v = [int]$Matches[1] }
+        if ($v -ge 100 -and $v -le 500) { return $v }
+        if ($v) { Write-Log "scale: $v% in $file is outside 100..500, ignored" }
     } catch { Write-Log "scale: cannot read $file ($($_.Exception.Message))" }
     0
 }
@@ -36,9 +43,11 @@ function Set-StartScale {
     $pct = 0; $src = ''
     foreach ($d in $(if ($StickMarker) { [IO.DriveInfo]::GetDrives() } else { @() })) {
         if ($d.Name -like 'X:*' -or $d.DriveType -notin 'Fixed', 'Removable' -or -not $d.IsReady) { continue }
-        if (-not (Test-Path -LiteralPath (Join-Path $d.RootDirectory.FullName $StickMarker))) { continue }   # not the boot stick
+        if (-not ('BootStick' -as [type])) { Write-Log 'scale: DisplayLayout.dll not loaded, boot stick not searched'; break }
+        if (-not [BootStick]::PlainFile((Join-Path $d.RootDirectory.FullName $StickMarker))) { continue }   # not the boot stick
+        if (-not [BootStick]::DriveOk($d.Name[0])) { Write-Log "scale: $($d.Name) has the marker file but is an internal disk, ignored"; continue }
         $f = Join-Path $d.RootDirectory.FullName $StickConfig
-        if (Test-Path -LiteralPath $f) { $pct = Get-ScaleFrom $f; if ($pct) { $src = $f; break } }
+        if ([BootStick]::PlainFile($f)) { $pct = Get-ScaleFrom $f; if ($pct) { $src = $f; break } }
     }
     if (-not $pct) { $pct = Get-ScaleFrom $Config; $src = $Config }
     if (-not $pct) { Write-Log 'scale: no default in the configuration'; return }
@@ -58,7 +67,8 @@ try {
         $mons = @([DisplayLayout]::List() | Where-Object { $_.Modes.Count -gt 0 })
         $paths = [DisplayLayout]::AllPathCount()
         Write-Log ("waiting: outputs with modes={0} allPaths={1} adapters={2}" -f $mons.Count, $paths, (($mons | ForEach-Object Adapter | Select-Object -Unique) -join ' / '))
-        if ($mons.Count -ge $want -and ($mons.Adapter -notmatch 'Basic Display')) { break }
+        # outputs of a real GPU driver; "-notmatch" on the whole list was already true with one of them
+        if (@($mons | Where-Object { $_.Adapter -notmatch 'Basic Display' }).Count -ge $want) { break }
         Start-Sleep -Seconds 3
     } while (((Get-Date) - $t0).TotalSeconds -lt $TimeoutSec)
 
@@ -83,13 +93,20 @@ try {
                 Sort-Object { ($_.Modes | ForEach-Object { $w, $r = $_ -split '@'; $a, $b = $w -split 'x'; [int]$a * [int]$b } | Measure-Object -Maximum).Maximum } -Descending | Select-Object -First 1
         if ($cand) { $assign[$c.id] = $cand.Device; Write-Log "map $($c.id) ($($c.width)x$($c.height)) -> $($cand.Device)" } else { Write-Log "WARN no output offers $($c.width)x$($c.height) for $($c.id)" }
     }
-    $prim = $cfg.monitors | Where-Object id -eq $cfg.primary
-    foreach ($c in $cfg.monitors) {
-        if (-not $assign.ContainsKey($c.id)) { continue }
+    # the main monitor: "primary", or the first one that is connected (Windows needs one at 0,0)
+    $here = @($cfg.monitors | Where-Object { $assign.ContainsKey($_.id) })
+    if (-not $here) { Write-Log 'WARN no configured monitor is connected; layout unchanged'; return }
+    $prim = $here | Where-Object id -eq $cfg.primary | Select-Object -First 1
+    if (-not $prim) { $prim = $here[0]; Write-Log "WARN primary '$($cfg.primary)' is not connected, using $($prim.id)" }
+    $left = 0; $right = [int]$prim.width     # 3 and more monitors: next to each other, not on top of each other
+    foreach ($c in $here) {
         $dev = $assign[$c.id]; $m = $mons | Where-Object Device -eq $dev
         $hz = $c.refresh; if (-not ($m.Modes -contains "$($c.width)x$($c.height)@$hz")) { $hz = ($m.Modes | Where-Object { $_ -like "$($c.width)x$($c.height)@*" } | ForEach-Object { [int]($_ -split '@')[1] } | Measure-Object -Maximum).Maximum; Write-Log "WARN $($c.id): $($c.refresh) Hz not offered, using $hz Hz" }
-        $isPrim = $c.id -eq $cfg.primary
-        $x = 0; if (-not $isPrim) { $x = if ($c.position -eq 'left') { -[int]$c.width } else { [int]$prim.width } }
+        $isPrim = $c.id -eq $prim.id
+        $x = 0
+        if (-not $isPrim) {
+            if ($c.position -eq 'left') { $left -= [int]$c.width; $x = $left } else { $x = $right; $right += [int]$c.width }
+        }
         $rc = [DisplayLayout]::Stage($dev, [int]$c.width, [int]$c.height, [int]$hz, $x, 0, $isPrim)
         Write-Log "stage $($c.id) $dev $($c.width)x$($c.height)@$hz pos=$x,0 primary=$isPrim rc=$rc"
     }
